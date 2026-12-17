@@ -29,8 +29,7 @@ import kotlin.math.max
 class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
-    private lateinit var keysBox: EditText
-    private lateinit var detected: TextView
+    private lateinit var lastError: TextView
     private lateinit var progress: ProgressBar
     private lateinit var preview: EyeView
     private lateinit var speaker: Speaker
@@ -101,6 +100,12 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#1A1E2C"))
         }
         col.addView(status)
+        lastError = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#FF6B6B"))
+            setPadding(0, dp(8), 0, 0)
+        }
+        col.addView(lastError)
 
         // setup
         col.addView(label("SETUP (top to bottom)"))
@@ -129,30 +134,6 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(progress)
 
-        // keys
-        col.addView(label("API KEYS"))
-        keysBox = EditText(this).apply {
-            hint = "Paste your API keys here, one per line"
-            setText(Prefs.get(this@MainActivity, Prefs.KEYS))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7390"))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 3
-            gravity = Gravity.TOP
-        }
-        col.addView(keysBox)
-        detected = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#45E08A"))
-            setPadding(0, dp(6), 0, 0)
-            text = KeyPool.summary(this@MainActivity)
-        }
-        col.addView(detected)
-        col.addView(button("Save and detect keys") {
-            saveKeys()
-            Toast.makeText(this, detected.text, Toast.LENGTH_SHORT).show()
-        })
-
         // avatar
         col.addView(label("YOUR IMAGE"))
         col.addView(button("Choose image from gallery") { pickImage.launch("image/*") })
@@ -172,10 +153,12 @@ class MainActivity : AppCompatActivity() {
             Prefs.put(this, Prefs.VOICE, voices[i].name)
             mark(voiceChips, i)
         })
-        col.addView(row(listOf("Phone voice", "Gemini voice"), engineChips) { i ->
-            Prefs.put(this, Prefs.ENGINE, engines[i])
-            mark(engineChips, i)
-        })
+        if (KeyPool.gemini(this).isNotEmpty()) {
+            col.addView(row(listOf("Phone voice", "Gemini voice"), engineChips) { i ->
+                Prefs.put(this, Prefs.ENGINE, engines[i])
+                mark(engineChips, i)
+            })
+        }
         col.addView(button("Test voice") {
             saveKeys()
             preview.speaking()
@@ -227,6 +210,8 @@ class MainActivity : AppCompatActivity() {
             "Voice model: ${tick(VoskModel.ready(this))}",
             "API keys: ${tick(KeyPool.all(this).isNotEmpty())}"
         ).joinToString("\n")
+        val err = Prefs.get(this, "last_error")
+        lastError.text = if (err.isBlank()) "" else "Last AI error: $err"
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -235,8 +220,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun saveKeys() {
-        Prefs.put(this, Prefs.KEYS, keysBox.text.toString())
-        detected.text = KeyPool.summary(this)
+        Prefs.put(this, "last_error", "")
         refresh()
     }
 

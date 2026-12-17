@@ -19,7 +19,8 @@ data class Plan(val say: String, val actions: List<Action>)
 enum class Provider(val label: String, val url: String, val model: String, val jsonMode: Boolean) {
     GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
     CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
-    GEMINI("Gemini", "", "gemini-2.5-flash", false),
+    GEMINI("Gemini", "", "gemini-flash-latest", false),
+    VERTEX("Google Vertex", "", "gemini-2.5-flash", false),
     OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
     ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
     NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
@@ -34,6 +35,7 @@ object KeyPool {
         k.startsWith("gsk_") -> Provider.GROQ
         k.startsWith("csk-") -> Provider.CEREBRAS
         k.startsWith("AIza") -> Provider.GEMINI
+        k.startsWith("AQ.") -> Provider.VERTEX
         k.startsWith("sk-ant-") -> Provider.ANTHROPIC
         k.startsWith("sk-or-") -> Provider.OPENROUTER
         k.startsWith("nvapi-") -> Provider.NVIDIA
@@ -68,6 +70,8 @@ object KeyPool {
             .joinToString(", ") { "${it.key.label} x${it.value.size}" }
     }
 }
+
+class HttpEx(val code: Int, msg: String) : Exception(msg)
 
 /** Asks the AI. Tries every detected key in turn until one works. */
 class AiClient(private val ctx: Context) {
@@ -112,29 +116,85 @@ class AiClient(private val ctx: Context) {
         return if (a >= 0 && b > a) t.substring(a, b + 1) else t
     }
 
+    // ---------- trying keys ----------
+
     private fun chat(system: String, user: String): String {
         val keys = KeyPool.ordered(ctx)
         if (keys.isEmpty()) throw Exception("No API key found. Add keys in the app.")
-        var last = ""
+        val errs = mutableListOf<String>()
         for (k in keys) {
             try {
                 return call(k, system, user)
             } catch (e: Exception) {
-                last = "${k.provider.label}: ${e.message}"
+                errs.add("${k.provider.label}: ${e.message}")
             }
         }
-        throw Exception(last)
+        throw Exception(errs.joinToString(" | "))
     }
 
-    private fun call(k: KeyInfo, system: String, user: String): String = when (k.provider) {
-        Provider.GEMINI -> gemini(k, system, user)
-        Provider.ANTHROPIC -> anthropic(k, system, user)
-        else -> openAi(k, system, user)
+    /** If the model name is old (404/400), ask the provider which models exist and retry once. */
+    private fun call(k: KeyInfo, system: String, user: String): String {
+        val first = modelCache[k.provider] ?: k.provider.model
+        try {
+            return run(k, first, system, user)
+        } catch (e: HttpEx) {
+            if (e.code != 404 && e.code != 400) throw e
+            val alt = discover(k)
+            if (alt == null || alt == first) throw e
+            val out = run(k, alt, system, user)
+            modelCache[k.provider] = alt
+            return out
+        }
     }
 
-    private fun openAi(k: KeyInfo, system: String, user: String): String {
+    private fun run(k: KeyInfo, model: String, system: String, user: String): String = when (k.provider) {
+        Provider.GEMINI -> gemini(k, model, system, user)
+        Provider.VERTEX -> vertex(k, model, system, user)
+        Provider.ANTHROPIC -> anthropic(k, model, system, user)
+        else -> openAi(k, model, system, user)
+    }
+
+    // ---------- http helpers ----------
+
+    private fun errText(code: Int, body: String): String {
+        val m = try {
+            val e = JSONObject(body).opt("error")
+            when (e) {
+                is JSONObject -> e.optString("message")
+                is String -> e
+                else -> ""
+            }
+        } catch (x: Exception) {
+            ""
+        }
+        return "HTTP $code" + if (m.isNotBlank()) ": " + m.take(110) else ""
+    }
+
+    private fun post(url: String, headers: Map<String, String>, body: JSONObject): String {
+        val b = Request.Builder().url(url).post(body.toString().toRequestBody(jsonType))
+        for ((hk, hv) in headers) b.header(hk, hv)
+        http.newCall(b.build()).execute().use { r ->
+            val s = r.body?.string() ?: ""
+            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s))
+            return s
+        }
+    }
+
+    private fun getText(url: String, headers: Map<String, String>): String {
+        val b = Request.Builder().url(url).get()
+        for ((hk, hv) in headers) b.header(hk, hv)
+        http.newCall(b.build()).execute().use { r ->
+            val s = r.body?.string() ?: ""
+            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s))
+            return s
+        }
+    }
+
+    // ---------- providers ----------
+
+    private fun openAi(k: KeyInfo, model: String, system: String, user: String): String {
         val body = JSONObject()
-            .put("model", k.provider.model)
+            .put("model", model)
             .put("temperature", 0.2)
             .put(
                 "messages", JSONArray()
@@ -142,68 +202,125 @@ class AiClient(private val ctx: Context) {
                     .put(JSONObject().put("role", "user").put("content", user))
             )
         if (k.provider.jsonMode) body.put("response_format", JSONObject().put("type", "json_object"))
-        val req = Request.Builder()
-            .url(k.provider.url)
-            .header("Authorization", "Bearer ${k.key}")
-            .post(body.toString().toRequestBody(jsonType))
-            .build()
-        http.newCall(req).execute().use { r ->
-            val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-            return JSONObject(s).getJSONArray("choices").getJSONObject(0)
-                .getJSONObject("message").getString("content")
-        }
+        val s = post(k.provider.url, mapOf("Authorization" to "Bearer ${k.key}"), body)
+        return JSONObject(s).getJSONArray("choices").getJSONObject(0)
+            .getJSONObject("message").getString("content")
     }
 
-    private fun anthropic(k: KeyInfo, system: String, user: String): String {
+    private fun anthropic(k: KeyInfo, model: String, system: String, user: String): String {
         val body = JSONObject()
-            .put("model", k.provider.model)
+            .put("model", model)
             .put("max_tokens", 1024)
             .put("system", system)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
-        val req = Request.Builder()
-            .url(k.provider.url)
-            .header("x-api-key", k.key)
-            .header("anthropic-version", "2023-06-01")
-            .post(body.toString().toRequestBody(jsonType))
-            .build()
-        http.newCall(req).execute().use { r ->
-            val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-            return JSONObject(s).getJSONArray("content").getJSONObject(0).getString("text")
-        }
+        val s = post(
+            k.provider.url,
+            mapOf("x-api-key" to k.key, "anthropic-version" to "2023-06-01"),
+            body
+        )
+        return JSONObject(s).getJSONArray("content").getJSONObject(0).getString("text")
     }
 
-    private fun gemini(k: KeyInfo, system: String, user: String): String {
-        val body = JSONObject()
-            .put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system)))
+    private fun geminiBody(system: String, user: String): JSONObject = JSONObject()
+        .put(
+            "systemInstruction",
+            JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system)))
+        )
+        .put(
+            "contents", JSONArray().put(
+                JSONObject().put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", user)))
             )
-            .put(
-                "contents", JSONArray().put(
-                    JSONObject().put("role", "user")
-                        .put("parts", JSONArray().put(JSONObject().put("text", user)))
+        )
+        .put(
+            "generationConfig",
+            JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2)
+        )
+
+    private fun geminiText(s: String): String =
+        JSONObject(s).getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+
+    private fun gemini(k: KeyInfo, model: String, system: String, user: String): String {
+        val s = post(
+            "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent",
+            mapOf("x-goog-api-key" to k.key),
+            geminiBody(system, user)
+        )
+        return geminiText(s)
+    }
+
+    /** Keys that start with "AQ." are Google Vertex AI (express mode) keys. */
+    private fun vertex(k: KeyInfo, model: String, system: String, user: String): String {
+        val s = post(
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=${k.key}",
+            emptyMap(),
+            geminiBody(system, user)
+        )
+        return geminiText(s)
+    }
+
+    // ---------- finding a working model ----------
+
+    private fun discover(k: KeyInfo): String? = try {
+        when (k.provider) {
+            Provider.GEMINI -> {
+                val s = getText(
+                    "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                    mapOf("x-goog-api-key" to k.key)
                 )
-            )
-            .put(
-                "generationConfig",
-                JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2)
-            )
-        val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/${k.provider.model}:generateContent")
-            .header("x-goog-api-key", k.key)
-            .post(body.toString().toRequestBody(jsonType))
-            .build()
-        http.newCall(req).execute().use { r ->
-            val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
-            return JSONObject(s).getJSONArray("candidates").getJSONObject(0)
-                .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                val arr = JSONObject(s).optJSONArray("models") ?: JSONArray()
+                val names = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val m = arr.getJSONObject(i)
+                    val methods = m.optJSONArray("supportedGenerationMethods")
+                    var ok = false
+                    if (methods != null) {
+                        for (j in 0 until methods.length()) if (methods.getString(j) == "generateContent") ok = true
+                    }
+                    if (ok) names.add(m.getString("name").removePrefix("models/"))
+                }
+                pick(
+                    names,
+                    listOf("gemini-flash-latest", "gemini-2.5-flash", "gemini-3-flash", "gemini-2.0-flash"),
+                    listOf("lite", "tts", "image", "live", "audio", "embedding", "robotics", "computer", "thinking"),
+                    "flash"
+                )
+            }
+            Provider.VERTEX, Provider.ANTHROPIC -> null
+            else -> {
+                val url = k.provider.url.replace("/chat/completions", "/models")
+                val s = getText(url, mapOf("Authorization" to "Bearer ${k.key}"))
+                val arr = JSONObject(s).optJSONArray("data") ?: JSONArray()
+                val names = mutableListOf<String>()
+                for (i in 0 until arr.length()) names.add(arr.getJSONObject(i).getString("id"))
+                val prefer = when (k.provider) {
+                    Provider.GROQ -> listOf("llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant")
+                    Provider.CEREBRAS -> listOf("gpt-oss-120b", "llama-3.3-70b", "llama3.1-8b")
+                    Provider.OPENAI -> listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-5-mini")
+                    Provider.NVIDIA -> listOf("meta/llama-3.3-70b-instruct", "meta/llama-3.1-70b-instruct")
+                    else -> listOf("meta-llama/llama-3.3-70b-instruct:free")
+                }
+                pick(
+                    names, prefer,
+                    listOf("whisper", "guard", "tts", "embed", "moderation", "orpheus", "image", "audio", "safeguard"),
+                    ""
+                )
+            }
         }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun pick(names: List<String>, prefer: List<String>, bad: List<String>, must: String): String? {
+        for (p in prefer) if (names.contains(p)) return p
+        val good = names.filter { n -> bad.none { n.contains(it, ignoreCase = true) } }
+        return good.firstOrNull { must.isEmpty() || it.contains(must, ignoreCase = true) } ?: good.firstOrNull()
     }
 
     companion object {
+        private val modelCache = mutableMapOf<Provider, String>()
+
         private val PLAN_SYSTEM = """
 You are Atlas, a voice assistant that controls an Android phone. The user speaks English.
 Reply ONLY with one JSON object: {"say":"...","actions":[...]}.

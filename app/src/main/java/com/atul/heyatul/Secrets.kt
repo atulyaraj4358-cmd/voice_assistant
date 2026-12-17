@@ -7,5 +7,8 @@ package com.atul.heyatul
  * You can also paste keys inside the app instead.
  */
 object Secrets {
-    const val RAW = """"""
+    const val RAW = """
+AQ.Ab8RN6IN58iLm3i_SoM59mBMJd2mNwPfC_ia9J4TpAfXK_lKjg
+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
+"""
 }
