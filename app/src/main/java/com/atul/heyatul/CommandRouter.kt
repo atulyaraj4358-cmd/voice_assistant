@@ -28,7 +28,7 @@ class CommandRouter(private val ctx: Context) {
 
     private fun global(action: Int) {
         val s = acc()
-        if (s == null) errors.add("Accessibility on nahi hai") else s.performGlobalAction(action)
+        if (s == null) errors.add("Accessibility is off") else s.performGlobalAction(action)
     }
 
     /** Returns text for "read" actions, null otherwise. */
@@ -39,7 +39,7 @@ class CommandRouter(private val ctx: Context) {
                 "read_screen" -> {
                     val s = acc()
                     if (s == null) {
-                        errors.add("Accessibility on nahi hai")
+                        errors.add("Accessibility is off")
                         return null
                     }
                     return s.screenText()
@@ -47,11 +47,11 @@ class CommandRouter(private val ctx: Context) {
                 "read_notifications" -> return NotificationReader.summary(5)
                 "open_app" -> {
                     val n = g.optString("app")
-                    if (!openApp(n)) errors.add("$n app nahi mila")
+                    if (!openApp(n)) errors.add("I couldn't find the $n app")
                     delay(1200)
                 }
                 "open_last_notification" -> {
-                    if (!NotificationReader.openLatest(g.optString("app"))) errors.add("Koi notification nahi mila")
+                    if (!NotificationReader.openLatest(g.optString("app"))) errors.add("No notification found")
                     delay(1200)
                 }
                 "home" -> global(AccessibilityService.GLOBAL_ACTION_HOME)
@@ -64,24 +64,24 @@ class CommandRouter(private val ctx: Context) {
                 "unlock_swipe" -> {
                     wake()
                     delay(800)
-                    acc()?.swipe("unlock") ?: errors.add("Accessibility on nahi hai")
+                    acc()?.swipe("unlock") ?: errors.add("Accessibility is off")
                 }
                 "scroll" -> {
                     val s = acc()
-                    if (s == null) errors.add("Accessibility on nahi hai") else s.swipe(g.optString("dir", "down"))
+                    if (s == null) errors.add("Accessibility is off") else s.swipe(g.optString("dir", "down"))
                     delay(400)
                 }
                 "click_text" -> {
                     val t = g.optString("text")
                     val s = acc()
-                    if (s == null) errors.add("Accessibility on nahi hai")
-                    else if (!s.clickText(t)) errors.add("$t screen par nahi mila")
+                    if (s == null) errors.add("Accessibility is off")
+                    else if (!s.clickText(t)) errors.add("I couldn't find $t on the screen")
                     delay(600)
                 }
                 "type_text" -> {
                     val s = acc()
-                    if (s == null) errors.add("Accessibility on nahi hai")
-                    else if (!s.typeText(g.optString("text"))) errors.add("Likhne ki jagah nahi mili")
+                    if (s == null) errors.add("Accessibility is off")
+                    else if (!s.typeText(g.optString("text"))) errors.add("I couldn't find a text box")
                 }
                 "confirm_send" -> pendingConfirm = true
                 "call" -> call(g.optString("name"))
@@ -162,7 +162,7 @@ class CommandRouter(private val ctx: Context) {
         val digits = name.count { it.isDigit() }
         val number = if (digits >= 5) name else lookupNumber(name)
         if (number == null) {
-            errors.add("Contact nahi mila: $name")
+            errors.add("Contact not found: $name")
             return
         }
         launch(Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(number))))
@@ -186,7 +186,7 @@ class CommandRouter(private val ctx: Context) {
         val id = cm.cameraIdList.firstOrNull {
             cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         }
-        if (id == null) errors.add("Torch nahi mila") else cm.setTorchMode(id, on)
+        if (id == null) errors.add("No flashlight found") else cm.setTorchMode(id, on)
     }
 
     private fun volume(dir: String) {

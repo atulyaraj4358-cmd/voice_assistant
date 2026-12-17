@@ -15,7 +15,61 @@ import java.util.concurrent.TimeUnit
 data class Action(val type: String, val args: JSONObject)
 data class Plan(val say: String, val actions: List<Action>)
 
-/** Talks to Groq first, falls back to Gemini if Groq fails or has no key. */
+/** Order here = the order providers are tried (fast ones first). */
+enum class Provider(val label: String, val url: String, val model: String, val jsonMode: Boolean) {
+    GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
+    CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
+    GEMINI("Gemini", "", "gemini-2.5-flash", false),
+    OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
+    ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
+    NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
+    OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free", false)
+}
+
+data class KeyInfo(val key: String, val provider: Provider)
+
+/** Finds every key (from Secrets.kt and the app box) and detects the provider from its prefix. */
+object KeyPool {
+    fun detect(k: String): Provider? = when {
+        k.startsWith("gsk_") -> Provider.GROQ
+        k.startsWith("csk-") -> Provider.CEREBRAS
+        k.startsWith("AIza") -> Provider.GEMINI
+        k.startsWith("sk-ant-") -> Provider.ANTHROPIC
+        k.startsWith("sk-or-") -> Provider.OPENROUTER
+        k.startsWith("nvapi-") -> Provider.NVIDIA
+        k.startsWith("sk-") -> Provider.OPENAI
+        else -> null
+    }
+
+    fun all(ctx: Context): List<KeyInfo> {
+        val text = Secrets.RAW + "\n" + Prefs.get(ctx, Prefs.KEYS)
+        return text.split(Regex("[\\s,;]+"))
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .mapNotNull { k -> detect(k)?.let { KeyInfo(k, it) } }
+    }
+
+    fun ordered(ctx: Context): List<KeyInfo> =
+        all(ctx).groupBy { it.provider }
+            .toSortedMap(compareBy<Provider> { it.ordinal })
+            .values
+            .flatMap { it.shuffled() }
+            .take(8)
+
+    fun gemini(ctx: Context): List<String> =
+        all(ctx).filter { it.provider == Provider.GEMINI }.map { it.key }
+
+    fun summary(ctx: Context): String {
+        val a = all(ctx)
+        if (a.isEmpty()) return "No keys detected yet"
+        return "Detected: " + a.groupBy { it.provider }.entries
+            .sortedBy { it.key.ordinal }
+            .joinToString(", ") { "${it.key.label} x${it.value.size}" }
+    }
+}
+
+/** Asks the AI. Tries every detected key in turn until one works. */
 class AiClient(private val ctx: Context) {
 
     private val http = OkHttpClient.Builder()
@@ -59,40 +113,38 @@ class AiClient(private val ctx: Context) {
     }
 
     private fun chat(system: String, user: String): String {
-        val groqKey = Prefs.get(ctx, Prefs.GROQ_KEY).trim()
-        val gemKey = Prefs.get(ctx, Prefs.GEMINI_KEY).trim()
-        var lastErr = "Koi API key set nahi hai"
-        if (groqKey.isNotEmpty()) {
+        val keys = KeyPool.ordered(ctx)
+        if (keys.isEmpty()) throw Exception("No API key found. Add keys in the app.")
+        var last = ""
+        for (k in keys) {
             try {
-                return groq(groqKey, system, user)
+                return call(k, system, user)
             } catch (e: Exception) {
-                lastErr = "Groq: ${e.message}"
+                last = "${k.provider.label}: ${e.message}"
             }
         }
-        if (gemKey.isNotEmpty()) {
-            try {
-                return gemini(gemKey, system, user)
-            } catch (e: Exception) {
-                lastErr = "$lastErr, Gemini: ${e.message}"
-            }
-        }
-        throw Exception(lastErr)
+        throw Exception(last)
     }
 
-    private fun groq(key: String, system: String, user: String): String {
-        val model = Prefs.get(ctx, Prefs.GROQ_MODEL, Prefs.DEF_GROQ_MODEL).ifBlank { Prefs.DEF_GROQ_MODEL }
+    private fun call(k: KeyInfo, system: String, user: String): String = when (k.provider) {
+        Provider.GEMINI -> gemini(k, system, user)
+        Provider.ANTHROPIC -> anthropic(k, system, user)
+        else -> openAi(k, system, user)
+    }
+
+    private fun openAi(k: KeyInfo, system: String, user: String): String {
         val body = JSONObject()
-            .put("model", model)
+            .put("model", k.provider.model)
             .put("temperature", 0.2)
-            .put("response_format", JSONObject().put("type", "json_object"))
             .put(
                 "messages", JSONArray()
                     .put(JSONObject().put("role", "system").put("content", system))
                     .put(JSONObject().put("role", "user").put("content", user))
             )
+        if (k.provider.jsonMode) body.put("response_format", JSONObject().put("type", "json_object"))
         val req = Request.Builder()
-            .url("https://api.groq.com/openai/v1/chat/completions")
-            .header("Authorization", "Bearer $key")
+            .url(k.provider.url)
+            .header("Authorization", "Bearer ${k.key}")
             .post(body.toString().toRequestBody(jsonType))
             .build()
         http.newCall(req).execute().use { r ->
@@ -103,8 +155,26 @@ class AiClient(private val ctx: Context) {
         }
     }
 
-    private fun gemini(key: String, system: String, user: String): String {
-        val model = Prefs.get(ctx, Prefs.GEMINI_MODEL, Prefs.DEF_GEMINI_MODEL).ifBlank { Prefs.DEF_GEMINI_MODEL }
+    private fun anthropic(k: KeyInfo, system: String, user: String): String {
+        val body = JSONObject()
+            .put("model", k.provider.model)
+            .put("max_tokens", 1024)
+            .put("system", system)
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
+        val req = Request.Builder()
+            .url(k.provider.url)
+            .header("x-api-key", k.key)
+            .header("anthropic-version", "2023-06-01")
+            .post(body.toString().toRequestBody(jsonType))
+            .build()
+        http.newCall(req).execute().use { r ->
+            val s = r.body?.string() ?: ""
+            if (!r.isSuccessful) throw Exception("HTTP ${r.code}")
+            return JSONObject(s).getJSONArray("content").getJSONObject(0).getString("text")
+        }
+    }
+
+    private fun gemini(k: KeyInfo, system: String, user: String): String {
         val body = JSONObject()
             .put(
                 "systemInstruction",
@@ -121,8 +191,8 @@ class AiClient(private val ctx: Context) {
                 JSONObject().put("responseMimeType", "application/json").put("temperature", 0.2)
             )
         val req = Request.Builder()
-            .url("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-            .header("x-goog-api-key", key)
+            .url("https://generativelanguage.googleapis.com/v1beta/models/${k.provider.model}:generateContent")
+            .header("x-goog-api-key", k.key)
             .post(body.toString().toRequestBody(jsonType))
             .build()
         http.newCall(req).execute().use { r ->
@@ -135,9 +205,9 @@ class AiClient(private val ctx: Context) {
 
     companion object {
         private val PLAN_SYSTEM = """
-You are Atul, a voice assistant that controls an Android phone. The user speaks Hindi, Hinglish or English.
+You are Atlas, a voice assistant that controls an Android phone. The user speaks English.
 Reply ONLY with one JSON object: {"say":"...","actions":[...]}.
-- "say": a short spoken reply (max 2 short sentences) in the user's language. If the user spoke Hindi/Hinglish, write it in Hindi (Devanagari).
+- "say": a short spoken reply in English (max 2 short sentences).
 - "actions": ordered list of objects, each {"type":"...", ...args}. Empty list if the user is only chatting.
 
 Action types:
@@ -152,7 +222,7 @@ confirm_send  (ask the user to confirm, then press Send; ALWAYS use this after t
 read_screen  (read what is on the screen)
 read_notifications  (read the latest notifications/messages)
 open_last_notification {app?}  (open the latest notification, e.g. the chat of the newest WhatsApp message)
-call {name}  (contact name in Latin script as likely saved, or a phone number)
+call {name}  (contact name as likely saved, or a phone number)
 alarm {hour, minute, label}  (24-hour clock)
 timer {seconds}
 torch {on: true|false}
@@ -163,7 +233,7 @@ web_search {query}
 wait {ms}
 
 Rules:
-- To reply to a newest message: open_last_notification, wait 1500, type_text, confirm_send. In "say" ask "Bhej du?" style question.
+- To reply to the newest message: open_last_notification, wait 1500, type_text, confirm_send. In "say" ask "Shall I send it?".
 - Never send a message without confirm_send.
 - To only read messages/notifications use read_notifications. For questions about the screen use read_screen.
 - For alarms compute hour/minute from the current time when the user says relative times.
@@ -171,9 +241,9 @@ Rules:
 """.trimIndent()
 
         private val ANSWER_SYSTEM = """
-You are Atul, a voice assistant on an Android phone. Using the phone data given, answer the user's request.
-Reply ONLY with JSON: {"say":"..."}. Keep it short and natural for speaking, in the user's language
-(Hindi in Devanagari if the user spoke Hindi/Hinglish). When reading messages say who sent what.
+You are Atlas, a voice assistant on an Android phone. Using the phone data given, answer the user's request.
+Reply ONLY with JSON: {"say":"..."}. Keep it short and natural for speaking, in English.
+When reading messages say who sent what.
 """.trimIndent()
     }
 }

@@ -2,44 +2,81 @@ package com.atul.heyatul
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.view.View
+import android.view.animation.LinearInterpolator
+import kotlin.math.min
+import kotlin.math.sin
 
-/** The floating eye: sleeps (closed line) and opens when Atul wakes. */
+/**
+ * The floating avatar. Shows your own image (or a default eye) inside a circle,
+ * with a different animation for each state: sleeping, listening, thinking, speaking.
+ */
 class EyeView(context: Context) : View(context) {
 
-    private var open = 0f
-    private var pulse = 0f
-    private var irisColor = Color.parseColor("#27D6FF")
+    enum class State { SLEEP, LISTENING, THINKING, SPEAKING }
 
-    private val bg = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var state = State.SLEEP
+    private var open = 0f
+    private var phase = 0f
+    private var avatar: Bitmap? = null
+
+    private val cyan = Color.parseColor("#27D6FF")
+    private val purple = Color.parseColor("#B678FF")
+    private val green = Color.parseColor("#45E08A")
+
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 4f
         strokeCap = Paint.Cap.ROUND
     }
+    private val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val path = Path()
     private val clip = Path()
 
     private var openAnim: ValueAnimator? = null
-    private val pulseAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 700
-        repeatMode = ValueAnimator.REVERSE
+    private val loop = ValueAnimator.ofFloat(0f, 1f).apply {
+        interpolator = LinearInterpolator()
         repeatCount = ValueAnimator.INFINITE
+        duration = 3600
         addUpdateListener {
-            pulse = it.animatedValue as Float
+            phase = it.animatedValue as Float
             invalidate()
         }
     }
 
-    private fun animateOpen(to: Float) {
+    fun setAvatar(b: Bitmap?) {
+        avatar = b
+        invalidate()
+    }
+
+    fun sleep() = setState(State.SLEEP, 0f)
+    fun listening() = setState(State.LISTENING, 1f)
+    fun thinking() = setState(State.THINKING, 1f)
+    fun speaking() = setState(State.SPEAKING, 1f)
+
+    fun setState(s: State) = setState(s, if (s == State.SLEEP) 0f else 1f)
+
+    private fun setState(s: State, target: Float) {
+        state = s
+        loop.duration = when (s) {
+            State.SLEEP -> 3600L
+            State.LISTENING -> 1500L
+            State.THINKING -> 1100L
+            State.SPEAKING -> 900L
+        }
+        if (loop.isStarted) {
+            loop.cancel()
+            loop.start()
+        }
         openAnim?.cancel()
-        openAnim = ValueAnimator.ofFloat(open, to).apply {
+        openAnim = ValueAnimator.ofFloat(open, target).apply {
             duration = 320
             addUpdateListener {
                 open = it.animatedValue as Float
@@ -47,36 +84,27 @@ class EyeView(context: Context) : View(context) {
             }
             start()
         }
-        if (to > 0f) {
-            if (!pulseAnim.isRunning) pulseAnim.start()
-        } else {
-            pulseAnim.cancel()
-        }
     }
 
-    fun sleep() {
-        animateOpen(0f)
-    }
-
-    fun listening() {
-        irisColor = Color.parseColor("#27D6FF")
-        animateOpen(1f)
-    }
-
-    fun thinking() {
-        irisColor = Color.parseColor("#B678FF")
-        animateOpen(1f)
-    }
-
-    fun speaking() {
-        irisColor = Color.parseColor("#45E08A")
-        animateOpen(1f)
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!loop.isStarted) loop.start()
     }
 
     override fun onDetachedFromWindow() {
-        pulseAnim.cancel()
+        loop.cancel()
         openAnim?.cancel()
         super.onDetachedFromWindow()
+    }
+
+    private fun withAlpha(c: Int, a: Int): Int =
+        Color.argb(a.coerceIn(0, 255), Color.red(c), Color.green(c), Color.blue(c))
+
+    private fun stateColor() = when (state) {
+        State.SLEEP -> Color.parseColor("#9AA3B8")
+        State.LISTENING -> cyan
+        State.THINKING -> purple
+        State.SPEAKING -> green
     }
 
     override fun onDraw(c: Canvas) {
@@ -84,40 +112,95 @@ class EyeView(context: Context) : View(context) {
         val h = height.toFloat()
         val cx = w / 2
         val cy = h / 2
+        val half = min(w, h) / 2f
+        val pad = half * 0.2f
+        val twoPi = (2 * Math.PI).toFloat()
+        var ir = half - pad
+        if (state == State.SLEEP) ir *= 1f + 0.03f * sin(phase * twoPi)
 
-        bg.color = Color.argb(170, 10, 12, 20)
-        c.drawCircle(cx, cy, w / 2f - 2f, bg)
+        // animated rings
+        when (state) {
+            State.SLEEP -> {
+                ring.strokeWidth = 3f
+                ring.color = withAlpha(cyan, 55)
+                c.drawCircle(cx, cy, ir + pad * 0.5f, ring)
+            }
+            State.LISTENING -> {
+                ring.strokeWidth = 4f
+                for (k in 0..1) {
+                    val p = (phase + k * 0.5f) % 1f
+                    ring.color = withAlpha(cyan, (210 * (1f - p)).toInt())
+                    c.drawCircle(cx, cy, ir + pad * p, ring)
+                }
+            }
+            State.THINKING -> {
+                val r = ir + pad * 0.5f
+                ring.strokeWidth = 4f
+                ring.color = withAlpha(purple, 70)
+                c.drawCircle(cx, cy, r, ring)
+                ring.strokeWidth = 7f
+                ring.color = purple
+                c.drawArc(RectF(cx - r, cy - r, cx + r, cy + r), phase * 360f, 110f, false, ring)
+            }
+            State.SPEAKING -> {
+                ring.strokeWidth = 4f
+                for (k in 0..2) {
+                    val p = 0.5f + 0.5f * sin(phase * twoPi + k * 1.3f)
+                    ring.color = withAlpha(green, (90 + 150 * p).toInt())
+                    c.drawCircle(cx, cy, ir + pad * (0.25f + 0.75f * p * (k + 1) / 3f), ring)
+                }
+            }
+        }
 
-        val ew = w * 0.74f
-        val eh = h * 0.46f * open
+        // content inside a circle
+        clip.reset()
+        clip.addCircle(cx, cy, ir, Path.Direction.CW)
+        c.save()
+        c.clipPath(clip)
+        val bmp = avatar
+        if (bmp != null) {
+            val s = min(bmp.width, bmp.height)
+            val src = Rect((bmp.width - s) / 2, (bmp.height - s) / 2, (bmp.width + s) / 2, (bmp.height + s) / 2)
+            bmpPaint.alpha = (115 + 140 * open).toInt().coerceIn(0, 255)
+            c.drawBitmap(bmp, src, RectF(cx - ir, cy - ir, cx + ir, cy + ir), bmpPaint)
+        } else {
+            drawEye(c, cx, cy, ir)
+        }
+        c.restore()
 
+        ring.strokeWidth = 3f
+        ring.color = withAlpha(stateColor(), 230)
+        c.drawCircle(cx, cy, ir, ring)
+    }
+
+    private fun drawEye(c: Canvas, cx: Float, cy: Float, ir: Float) {
+        fill.color = Color.argb(215, 10, 12, 20)
+        c.drawCircle(cx, cy, ir, fill)
+
+        val ew = ir * 1.5f
+        val eh = ir * 0.9f * open
         if (open < 0.06f) {
             path.reset()
             path.moveTo(cx - ew / 2, cy)
-            path.quadTo(cx, cy + h * 0.13f, cx + ew / 2, cy)
-            stroke.color = Color.argb(230, 170, 180, 205)
-            c.drawPath(path, stroke)
+            path.quadTo(cx, cy + ir * 0.25f, cx + ew / 2, cy)
+            ring.strokeWidth = 4f
+            ring.color = Color.argb(230, 170, 180, 205)
+            c.drawPath(path, ring)
             return
         }
-
         val oval = RectF(cx - ew / 2, cy - eh / 2, cx + ew / 2, cy + eh / 2)
-        clip.reset()
-        clip.addOval(oval, Path.Direction.CW)
-
+        val eyeClip = Path().apply { addOval(oval, Path.Direction.CW) }
         c.save()
-        c.clipPath(clip)
+        c.clipPath(eyeClip)
         fill.color = Color.WHITE
         c.drawRect(oval, fill)
-        val ir = eh * 0.56f * (1f + 0.08f * pulse)
-        fill.color = irisColor
-        c.drawCircle(cx, cy, ir, fill)
+        val r = eh * 0.56f
+        fill.color = stateColor()
+        c.drawCircle(cx, cy, r, fill)
         fill.color = Color.BLACK
-        c.drawCircle(cx, cy, ir * 0.5f, fill)
+        c.drawCircle(cx, cy, r * 0.5f, fill)
         fill.color = Color.WHITE
-        c.drawCircle(cx - ir * 0.3f, cy - ir * 0.3f, ir * 0.18f, fill)
+        c.drawCircle(cx - r * 0.3f, cy - r * 0.3f, r * 0.18f, fill)
         c.restore()
-
-        stroke.color = irisColor
-        c.drawOval(oval, stroke)
     }
 }

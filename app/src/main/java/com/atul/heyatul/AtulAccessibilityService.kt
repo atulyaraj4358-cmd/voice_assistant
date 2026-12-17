@@ -79,7 +79,7 @@ class AtulAccessibilityService : AccessibilityService() {
     }
 
     fun screenText(): String {
-        val root = rootInActiveWindow ?: return "Screen khaali hai ya padhi nahi ja sakti"
+        val root = rootInActiveWindow ?: return "The screen is empty or can't be read"
         val sb = StringBuilder()
         collect(root, sb)
         return sb.toString().take(3500)

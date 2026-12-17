@@ -30,7 +30,7 @@ class NotificationReader : NotificationListenerService() {
 
         fun summary(n: Int): String {
             val r = recent(n)
-            if (r.isEmpty()) return "Koi naya notification nahi hai"
+            if (r.isEmpty()) return "No new notifications"
             return r.joinToString("\n") { "[${it.pkg.substringAfterLast('.')}] ${it.title}: ${it.text}" }
         }
 

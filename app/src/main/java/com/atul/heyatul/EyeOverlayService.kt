@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
@@ -14,9 +15,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
@@ -30,11 +31,12 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.SpeechService
-import java.util.Locale
+import java.io.File
+import kotlin.math.abs
 import org.vosk.android.RecognitionListener as VoskListener
 
 /**
- * Heart of Atul: shows the eye, listens for "Hey Atul" (offline Vosk),
+ * Heart of Atlas: shows the avatar, listens for "Hey Atlas" (offline Vosk),
  * then listens to the command, asks the AI, runs actions and speaks the reply.
  */
 class EyeOverlayService : Service() {
@@ -46,9 +48,7 @@ class EyeOverlayService : Service() {
 
     private lateinit var ai: AiClient
     private lateinit var router: CommandRouter
-
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
+    private lateinit var speaker: Speaker
 
     private var model: Model? = null
     private var speech: SpeechService? = null
@@ -63,16 +63,8 @@ class EyeOverlayService : Service() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         ai = AiClient(this)
         router = CommandRouter(this)
+        speaker = Speaker(this)
         addEye()
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsReady = true
-                val r = tts?.setLanguage(Locale("hi", "IN"))
-                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts?.setLanguage(Locale.US)
-                }
-            }
-        }
         loadModelAndListen()
     }
 
@@ -82,7 +74,7 @@ class EyeOverlayService : Service() {
         scope.cancel()
         stopWake()
         recognizer?.destroy()
-        tts?.shutdown()
+        speaker.shutdown()
         try {
             eye?.let { wm.removeView(it) }
         } catch (_: Exception) {
@@ -93,12 +85,12 @@ class EyeOverlayService : Service() {
     // ---------- setup ----------
 
     private fun startAsForeground() {
-        val ch = "atul"
+        val ch = "atlas"
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(NotificationChannel(ch, "Atul", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel(ch, "Atlas", NotificationManager.IMPORTANCE_LOW))
         val n: Notification = Notification.Builder(this, ch)
-            .setContentTitle("Atul sun raha hai")
-            .setContentText("\"Hey Atul\" bolo")
+            .setContentTitle("Atlas is listening")
+            .setContentText("Say \"Hey Atlas\"")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -110,8 +102,16 @@ class EyeOverlayService : Service() {
 
     private fun addEye() {
         val d = resources.displayMetrics.density
-        val size = (64 * d).toInt()
+        val dp = when (Prefs.get(this, Prefs.SIZE, "M")) {
+            "S" -> 56
+            "L" -> 96
+            else -> 72
+        }
+        val size = (dp * d).toInt()
         val v = EyeView(this)
+        val f = File(filesDir, Prefs.AVATAR_FILE)
+        if (f.exists()) v.setAvatar(BitmapFactory.decodeFile(f.absolutePath))
+
         val lp = WindowManager.LayoutParams(
             size, size,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -121,16 +121,44 @@ class EyeOverlayService : Service() {
             PixelFormat.TRANSLUCENT
         )
         lp.gravity = Gravity.TOP or Gravity.END
-        lp.x = -size / 3
+        lp.x = -size / 6
         lp.y = (220 * d).toInt()
-        v.setOnClickListener { if (!busy) onWake() }
+
+        // drag to move, tap to wake
+        var lastX = 0f
+        var lastY = 0f
+        var moved = 0f
+        val slop = ViewConfiguration.get(this).scaledTouchSlop
+        v.setOnTouchListener { _, e ->
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = e.rawX
+                    lastY = e.rawY
+                    moved = 0f
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - lastX
+                    val dy = e.rawY - lastY
+                    lastX = e.rawX
+                    lastY = e.rawY
+                    moved += abs(dx) + abs(dy)
+                    lp.x -= dx.toInt()
+                    lp.y += dy.toInt()
+                    wm.updateViewLayout(v, lp)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved < slop && !busy) onWake()
+                }
+            }
+            true
+        }
         wm.addView(v, lp)
         eye = v
     }
 
     private fun loadModelAndListen() {
         if (!VoskModel.ready(this)) {
-            Toast.makeText(this, "Pehle app me Voice model download karo", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Download the voice model in the app first", Toast.LENGTH_LONG).show()
             return
         }
         Thread {
@@ -147,19 +175,14 @@ class EyeOverlayService : Service() {
 
     // ---------- wake word ----------
 
-    private fun isWake(text: String): Boolean {
-        val t = text.lowercase()
-        if (!t.contains("hey")) return false
-        return listOf("tool", "at all", "actual", "tall", "will", "attitude", "atul").any { t.contains(it) }
-    }
+    private fun isWake(text: String): Boolean = text.lowercase().contains("atlas")
 
     private fun startWake() {
         val m = model ?: return
         stopWake()
         eye?.sleep()
         try {
-            val grammar = "[\"hey a tool\", \"hey at all\", \"hey at tool\", \"hey actual\", " +
-                "\"hey a tall\", \"hey at will\", \"hey attitude\", \"[unk]\"]"
+            val grammar = "[\"hey atlas\", \"atlas\", \"[unk]\"]"
             val rec = Recognizer(m, 16000.0f, grammar)
             val s = SpeechService(rec, 16000.0f)
             speech = s
@@ -218,7 +241,7 @@ class EyeOverlayService : Service() {
 
     private fun listenCommand(confirmMode: Boolean) {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("Speech recognition available nahi hai") { sleepNow() }
+            speak("Speech recognition is not available on this phone") { sleepNow() }
             return
         }
         recognizer?.destroy()
@@ -236,7 +259,7 @@ class EyeOverlayService : Service() {
             override fun onError(error: Int) {
                 if (confirmMode) {
                     router.pendingConfirm = false
-                    speak("Theek hai, nahi bheja") { sleepNow() }
+                    speak("Okay, I did not send it") { sleepNow() }
                 } else {
                     sleepNow()
                 }
@@ -249,7 +272,7 @@ class EyeOverlayService : Service() {
         })
         val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
             .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
         eye?.listening()
@@ -281,7 +304,7 @@ class EyeOverlayService : Service() {
                     router.pendingConfirm = false
                 }
                 if (router.pendingConfirm) {
-                    if (!say.contains("?")) say += " भेज दूँ?"
+                    if (!say.contains("?")) say += " Shall I send it?"
                     speak(say) {
                         scope.launch {
                             delay(300)
@@ -292,46 +315,30 @@ class EyeOverlayService : Service() {
                     speak(say) { sleepNow() }
                 }
             } catch (e: Exception) {
-                speak("Error: ${e.message}") { sleepNow() }
+                speak("Sorry, something went wrong. ${e.message}") { sleepNow() }
             }
         }
     }
 
     private fun handleConfirm(text: String) {
         val t = text.lowercase()
-        val yes = listOf("haan", "han", "yes", "bhej", "send", "kar do", "ok", "okay", "हाँ", "हां", "भेज", "कर दो", "ठीक")
+        val yes = listOf("yes", "yeah", "yep", "send", "ok", "okay", "sure", "do it", "go ahead", "haan", "han", "bhej", "हाँ", "हां", "भेज")
             .any { t.contains(it) }
         if (!yes) {
             router.pendingConfirm = false
-            speak("Theek hai, nahi bheja") { sleepNow() }
+            speak("Okay, I did not send it") { sleepNow() }
             return
         }
         eye?.thinking()
         scope.launch {
             val ok = router.sendNow()
-            speak(if (ok) "भेज दिया" else "Send button nahi mila") { sleepNow() }
+            speak(if (ok) "Sent" else "I couldn't find the send button") { sleepNow() }
         }
     }
 
     private fun speak(text: String, after: () -> Unit) {
         eye?.speaking()
-        val engine = tts
-        if (!ttsReady || engine == null || text.isBlank()) {
-            after()
-            return
-        }
-        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {}
-            override fun onDone(utteranceId: String?) {
-                handler.post { after() }
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                handler.post { after() }
-            }
-        })
-        engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "atul-" + System.currentTimeMillis())
+        speaker.speak(text) { after() }
     }
 
     private fun sleepNow() {

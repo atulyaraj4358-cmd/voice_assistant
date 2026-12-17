@@ -3,13 +3,11 @@ package com.atul.heyatul
 import android.content.Context
 
 object Prefs {
-    const val GROQ_KEY = "groq_key"
-    const val GEMINI_KEY = "gemini_key"
-    const val GROQ_MODEL = "groq_model"
-    const val GEMINI_MODEL = "gemini_model"
-
-    const val DEF_GROQ_MODEL = "llama-3.3-70b-versatile"
-    const val DEF_GEMINI_MODEL = "gemini-2.5-flash"
+    const val KEYS = "keys"
+    const val VOICE = "voice"
+    const val ENGINE = "engine" // "phone" or "gemini"
+    const val SIZE = "size"     // "S", "M", "L"
+    const val AVATAR_FILE = "avatar.png"
 
     private fun sp(c: Context) = c.getSharedPreferences("atul", Context.MODE_PRIVATE)
 
