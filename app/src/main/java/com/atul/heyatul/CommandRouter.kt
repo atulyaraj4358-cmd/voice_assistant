@@ -3,6 +3,7 @@ package com.atul.heyatul
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ResolveInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -12,6 +13,7 @@ import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
 import kotlinx.coroutines.delay
+import kotlin.math.max
 
 /** Turns AI actions into real phone operations. */
 class CommandRouter(private val ctx: Context) {
@@ -102,13 +104,11 @@ class CommandRouter(private val ctx: Context) {
                 "torch" -> torch(g.optBoolean("on", true))
                 "volume" -> volume(g.optString("dir"))
                 "open_settings" -> openSettings(g.optString("page"))
-                "youtube_search" -> {
-                    val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(g.optString("query")))
-                    try {
-                        launch(Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube"))
-                    } catch (e: Exception) {
-                        launch(Intent(Intent.ACTION_VIEW, uri))
-                    }
+                "youtube_search" -> youtubeSearch(g.optString("query"))
+                "youtube_play" -> {
+                    youtubeSearch(g.optString("query"))
+                    delay(3500)
+                    if (!tapFirstVideo()) errors.add("I opened the search but could not start a video")
                 }
                 "web_search" -> {
                     val uri = Uri.parse("https://www.google.com/search?q=" + Uri.encode(g.optString("query")))
@@ -121,6 +121,38 @@ class CommandRouter(private val ctx: Context) {
             errors.add("${a.type}: ${e.message}")
         }
         return null
+    }
+
+    private fun youtubeSearch(query: String) {
+        val uri = Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query))
+        try {
+            launch(Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.youtube"))
+        } catch (e: Exception) {
+            launch(Intent(Intent.ACTION_VIEW, uri))
+        }
+    }
+
+    /** Taps the first real video in the YouTube search results. */
+    private suspend fun tapFirstVideo(): Boolean {
+        val s = acc()
+        if (s == null) {
+            errors.add("Accessibility is off")
+            return false
+        }
+        repeat(6) {
+            val snap = s.snapshot()
+            val n = snap.nodes.firstOrNull { it.label.lowercase().contains("play video") }
+                ?: snap.nodes.firstOrNull {
+                    val l = it.label.lowercase()
+                    it.clickable && l.length > 30 && l.contains(" views") && it.bounds.height() > 200
+                }
+            if (n != null) {
+                s.tapNode(n)
+                return true
+            }
+            delay(1000)
+        }
+        return false
     }
 
     suspend fun sendNow(): Boolean {
@@ -140,20 +172,70 @@ class CommandRouter(private val ctx: Context) {
         wl.acquire(4000)
     }
 
-    private fun openApp(name: String): Boolean {
-        val pm = ctx.packageManager
-        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(main, 0)
-        val q = name.lowercase().trim()
-        if (q.isEmpty()) return false
-        val match = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == q }
-            ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
-            ?: apps.firstOrNull {
-                val l = it.loadLabel(pm).toString().lowercase()
-                l.length > 2 && q.contains(l)
+    private val aliases = mapOf(
+        "insta" to "instagram", "ig" to "instagram", "fb" to "facebook", "yt" to "youtube",
+        "wa" to "whatsapp", "whatsup" to "whatsapp", "gpay" to "googlepay", "tg" to "telegram",
+        "snap" to "snapchat", "cam" to "camera", "store" to "playstore", "playstor" to "playstore"
+    )
+
+    private fun norm(s: String) = s.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+    private fun lev(a: String, b: String): Int {
+        val d = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            var prev = d[0]
+            d[0] = i
+            for (j in 1..b.length) {
+                val tmp = d[j]
+                d[j] = minOf(d[j] + 1, d[j - 1] + 1, prev + if (a[i - 1] == b[j - 1]) 0 else 1)
+                prev = tmp
             }
-            ?: return false
-        val i = pm.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
+        }
+        return d[b.length]
+    }
+
+    private fun sim(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        return 1.0 - lev(a, b).toDouble() / max(a.length, b.length)
+    }
+
+    /** Names of the apps installed on the phone, so the AI can pick the exact one. */
+    fun appLabels(): List<String> {
+        val pm = ctx.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        return apps.map { it.loadLabel(pm).toString() }.filter { it.isNotBlank() }.distinct().sorted().take(220)
+    }
+
+    /** Opens the app whose name is closest to what was said (short names, typos and mis-hearings are fine). */
+    private fun openApp(nameRaw: String): Boolean {
+        val pm = ctx.packageManager
+        var q = norm(nameRaw)
+        if (q.isEmpty()) return false
+        q = aliases[q] ?: q
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+        var best: ResolveInfo? = null
+        var bestScore = 0.0
+        for (a in apps) {
+            val label = a.loadLabel(pm).toString()
+            val full = norm(label)
+            if (full.isEmpty()) continue
+            var score = when {
+                full == q -> 1.0
+                full.startsWith(q) || q.startsWith(full) -> 0.92
+                full.length >= 3 && (full.contains(q) || q.contains(full)) -> 0.85
+                else -> sim(full, q)
+            }
+            for (w in label.lowercase().split(Regex("[^a-z0-9]+"))) {
+                if (w.length >= 3) score = maxOf(score, sim(w, q) * 0.95)
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = a
+            }
+        }
+        val m = best ?: return false
+        if (bestScore < 0.6) return false
+        val i = pm.getLaunchIntentForPackage(m.activityInfo.packageName) ?: return false
         launch(i)
         return true
     }

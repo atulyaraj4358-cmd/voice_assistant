@@ -14,11 +14,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -37,12 +39,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var lastError: TextView
     private lateinit var progress: ProgressBar
+    private lateinit var keyBox: EditText
+    private lateinit var keysList: LinearLayout
     private lateinit var preview: EyeView
     private lateinit var speaker: Speaker
 
     private val voiceChips = mutableListOf<NeuButton>()
     private val sizeChips = mutableListOf<NeuButton>()
     private val engineChips = mutableListOf<NeuButton>()
+    private val wakeChips = mutableListOf<NeuButton>()
+    private val wakeModes = listOf("S", "N", "R")
     private val voices = Speaker.Voice.values()
     private val sizes = listOf("S", "M", "L")
     private val engines = listOf("phone", "gemini")
@@ -75,7 +81,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
         })
         col.addView(TextView(this).apply {
-            text = "Say \"Hey Atlas\" and your phone obeys"
+            text = "Say \"Hey Atlas\" or \"Hey Atul\""
             textSize = 13f
             setTextColor(Theme.MUTED)
             gravity = Gravity.CENTER
@@ -155,11 +161,51 @@ class MainActivity : AppCompatActivity() {
             rightMargin = dp(24)
         })
 
+        // ---- api keys ----
+        col.addView(section("API KEYS"))
+        val keyField = NeuCard(this).apply {
+            selectedLook = true
+            layoutParams = lp()
+        }
+        keyBox = EditText(this).apply {
+            hint = "Paste an API key here (Groq, Gemini, OpenRouter, ElevenLabs...)"
+            setHintTextColor(Theme.MUTED)
+            setTextColor(Theme.TEXT)
+            textSize = 13f
+            setBackgroundColor(Color.TRANSPARENT)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            minLines = 2
+            gravity = Gravity.TOP
+        }
+        keyField.addView(keyBox)
+        col.addView(keyField)
+        col.addView(neuButton("Add key") { addKeys() })
+        col.addView(neuButton("Test my keys") { testKeys() })
+        keysList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = lp()
+        }
+        col.addView(keysList)
+        renderKeys()
+
         // ---- abilities ----
         col.addView(section("ABILITIES"))
         col.addView(toggle("Conversation mode", "Keeps listening after a reply. Say \"bye\" to sleep.", "convo"))
         col.addView(toggle("Agent mode", "Controls apps step by step: comment, message, search.", "agent"))
         col.addView(toggle("Auto skip YouTube ads", "Taps Skip the moment it appears.", "adskip"))
+
+        // ---- wake word ----
+        col.addView(section("WAKE WORD  (Hey Atlas / Hey Atul)"))
+        col.addView(chipGrid(listOf("Strict", "Normal", "Relaxed"), wakeChips, 3) { i ->
+            Prefs.put(this, Prefs.WAKE, wakeModes[i])
+            mark(wakeChips, i)
+        })
+        col.addView(TextView(this).apply {
+            text = "Strict ignores videos, music and other voices. If Atlas misses you, choose Normal."
+            textSize = 11f
+            setTextColor(Theme.MUTED)
+            setPadding(dp(14), 0, dp(14), 0)
+        })
 
         // ---- image ----
         col.addView(section("YOUR IMAGE"))
@@ -171,7 +217,8 @@ class MainActivity : AppCompatActivity() {
         })
         col.addView(chipGrid(listOf("Small", "Medium", "Large"), sizeChips, 3) { i ->
             Prefs.put(this, Prefs.SIZE, sizes[i])
-            mark(sizeChips, i)
+            mark(wakeChips, max(0, wakeModes.indexOf(Prefs.get(this, Prefs.WAKE, "S"))))
+        mark(sizeChips, i)
         })
 
         // ---- voice ----
@@ -186,6 +233,12 @@ class MainActivity : AppCompatActivity() {
                 mark(engineChips, i)
             })
         }
+        col.addView(neuButton("Next phone voice (tap to hear)") {
+            val n = speaker.nextPhoneVoice()
+            preview.speaking()
+            speaker.speak("Hi, this is how I sound. Do you like it?") { preview.sleep() }
+            toast(if (n.isEmpty()) "No other phone voice found" else "Voice: $n")
+        })
         col.addView(neuButton("Test voice") {
             preview.speaking()
             speaker.speak("Hello, I am Atlas. How can I help you?") { preview.sleep() }
@@ -237,7 +290,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, 0)
         }, LinearLayout.LayoutParams(-1, -2))
         footCol.addView(TextView(this).apply {
-            text = "Atlas Voice Assistant  •  v1.1"
+            text = "Atlas Voice Assistant  •  v1.2"
             textSize = 11f
             setTextColor(Theme.MUTED)
             gravity = Gravity.CENTER
@@ -248,7 +301,7 @@ class MainActivity : AppCompatActivity() {
 
         // restore selections
         mark(sizeChips, max(0, sizes.indexOf(Prefs.get(this, Prefs.SIZE, "M"))))
-        mark(voiceChips, max(0, voices.indexOfFirst { it.name == Prefs.get(this, Prefs.VOICE, Speaker.Voice.MALE.name) }))
+        mark(voiceChips, max(0, voices.indexOfFirst { it.name == Prefs.get(this, Prefs.VOICE, Speaker.Voice.SWEET.name) }))
         mark(engineChips, max(0, engines.indexOf(Prefs.get(this, Prefs.ENGINE, "phone"))))
 
         // entrance animation
@@ -282,6 +335,7 @@ class MainActivity : AppCompatActivity() {
         dot(sb, notif, "Notification access")
         dot(sb, VoskModel.ready(this), "Voice model")
         dot(sb, KeyPool.all(this).isNotEmpty(), "AI keys")
+        if (KeyPool.eleven(this).isNotEmpty()) dot(sb, true, "ElevenLabs sweet voice")
         status.text = sb
         val err = Prefs.get(this, "last_error")
         lastError.text = if (err.isBlank()) "" else "Last AI error: $err"
@@ -297,6 +351,112 @@ class MainActivity : AppCompatActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refresh()
+    }
+
+    private fun addKeys() {
+        val found = KeyPool.tokens(keyBox.text.toString())
+        if (found.isEmpty()) {
+            toast("Paste a key first")
+            return
+        }
+        val current = KeyPool.tokens(Prefs.get(this, Prefs.KEYS)).toMutableList()
+        var added = 0
+        var unknown = 0
+        for (k in found) {
+            if (KeyPool.labelOf(k) == null) {
+                unknown++
+                continue
+            }
+            if (k !in current) {
+                current.add(k)
+                added++
+            }
+        }
+        Prefs.put(this, Prefs.KEYS, current.joinToString("\n"))
+        Prefs.put(this, "last_error", "")
+        keyBox.setText("")
+        renderKeys()
+        refresh()
+        toast(
+            when {
+                added > 0 -> "Added $added key(s). Atlas uses them right away."
+                unknown > 0 -> "I don't recognise that key type"
+                else -> "That key is already added"
+            }
+        )
+    }
+
+    private fun removeKey(k: String) {
+        val left = KeyPool.tokens(Prefs.get(this, Prefs.KEYS)).filter { it != k }
+        Prefs.put(this, Prefs.KEYS, left.joinToString("\n"))
+        renderKeys()
+        refresh()
+    }
+
+    private fun renderKeys() {
+        keysList.removeAllViews()
+        val mine = KeyPool.tokens(Prefs.get(this, Prefs.KEYS))
+        val builtin = KeyPool.tokens(Secrets.RAW)
+        if (mine.isEmpty() && builtin.isEmpty()) {
+            keysList.addView(TextView(this).apply {
+                text = "No keys yet. Paste one above."
+                textSize = 12f
+                setTextColor(Theme.MUTED)
+                setPadding(dp(14), dp(4), 0, 0)
+            })
+            return
+        }
+        for (k in builtin) keysList.addView(keyRow(k, null))
+        for (k in mine) keysList.addView(keyRow(k) { removeKey(k) })
+    }
+
+    private fun keyRow(k: String, onRemove: (() -> Unit)?): View {
+        val card = NeuCard(this)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(GradientTextView(this).apply {
+            text = KeyPool.labelOf(k) ?: "Unknown"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        })
+        row.addView(TextView(this).apply {
+            text = if (k.length > 12) k.take(5) + "…" + k.takeLast(4) else "••••"
+            textSize = 12f
+            setTextColor(Theme.MUTED)
+            setPadding(dp(10), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(GradientTextView(this).apply {
+            text = if (onRemove == null) "built-in" else "Remove"
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            colors = if (onRemove == null) intArrayOf(Theme.MUTED, Theme.MUTED) else intArrayOf(Theme.PINK, Theme.RED)
+            setPadding(dp(10), dp(8), dp(4), dp(8))
+            if (onRemove != null) setOnClickListener { onRemove() }
+        })
+        card.addView(row)
+        card.layoutParams = lp()
+        return card
+    }
+
+    private fun testKeys() {
+        toast("Testing your keys...")
+        Thread {
+            val msg = try {
+                val p = AiClient(this).plan("Say hello in one short sentence")
+                "AI works: " + p.say.take(80)
+            } catch (e: Exception) {
+                Prefs.put(this, "last_error", e.message ?: "error")
+                "AI error: " + (e.message ?: "unknown")
+            }
+            runOnUiThread {
+                refresh()
+                toast(msg)
+            }
+        }.start()
     }
 
     private fun downloadModel() {

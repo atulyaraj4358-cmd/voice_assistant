@@ -19,22 +19,33 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Speaks replies. "Phone voice" = Android TTS with a pitch/speed preset.
- * "Gemini voice" = natural voices from the Gemini API, falls back to phone voice on any error.
+ * Speaks replies. Order of preference:
+ * 1) ElevenLabs sweet voice (if an "sk_" key is in Secrets.kt), 2) Gemini voice (if chosen and an AIza key exists),
+ * 3) the phone's own voice (pitch/speed preset, and you can pick which installed voice).
+ * Any error just falls through to the next one.
  */
 class Speaker(private val ctx: Context) {
 
-    enum class Voice(val label: String, val pitch: Float, val rate: Float, val gemini: String, val style: String) {
-        SIGMA("Sigma male", 0.55f, 0.82f, "Algenib", "in a deep, calm, confident and slow voice"),
-        MALE("Male", 0.85f, 1.0f, "Orus", "in a clear, friendly male voice"),
-        GIRL("Girl", 1.2f, 1.02f, "Kore", "in a clear and friendly voice"),
-        SWEET("Sweet girl", 1.5f, 0.96f, "Leda", "in a soft, sweet and cheerful voice")
+    enum class Voice(
+        val label: String,
+        val pitch: Float,
+        val rate: Float,
+        val gemini: String,
+        val style: String,
+        val elevenName: String,
+        val elevenId: String
+    ) {
+        SIGMA("Sigma male", 0.55f, 0.82f, "Algenib", "in a deep, calm, confident and slow voice", "Adam", "pNInz6obpgDQGcFmaJgB"),
+        MALE("Male", 0.85f, 1.0f, "Orus", "in a clear, friendly male voice", "Brian", "nPczCjzI2devNBz1zQrb"),
+        GIRL("Girl", 1.15f, 1.0f, "Kore", "in a clear and friendly voice", "Sarah", "EXAVITQu4vr4xnSDxMaL"),
+        SWEET("Sweet girl", 1.3f, 0.92f, "Leda", "in a very soft, sweet, warm and cheerful voice", "Jessica", "cgSgspJ2msm6clMCkdW9")
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private var tts: TextToSpeech? = null
     private var ready = false
     private var track: AudioTrack? = null
+    private val elevenIds = mutableMapOf<String, String>()
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -50,8 +61,31 @@ class Speaker(private val ctx: Context) {
     }
 
     fun currentVoice(): Voice {
-        val name = Prefs.get(ctx, Prefs.VOICE, Voice.MALE.name)
-        return Voice.values().firstOrNull { it.name == name } ?: Voice.MALE
+        val name = Prefs.get(ctx, Prefs.VOICE, Voice.SWEET.name)
+        return Voice.values().firstOrNull { it.name == name } ?: Voice.SWEET
+    }
+
+    // ---------- choosing a phone voice ----------
+
+    fun phoneVoices(): List<String> {
+        val all = try {
+            tts?.voices?.toList()
+        } catch (e: Exception) {
+            null
+        } ?: return emptyList()
+        return all.filter { it.locale.language == "en" }
+            .sortedWith(compareByDescending<android.speech.tts.Voice> { it.quality }.thenBy { it.name })
+            .map { it.name }
+    }
+
+    /** Switches to the next installed English voice and returns its name. */
+    fun nextPhoneVoice(): String {
+        val list = phoneVoices()
+        if (list.isEmpty()) return ""
+        val i = list.indexOf(Prefs.get(ctx, Prefs.PHONE_VOICE)) + 1
+        val next = list[if (i >= list.size) 0 else i]
+        Prefs.put(ctx, Prefs.PHONE_VOICE, next)
+        return next
     }
 
     private fun once(f: () -> Unit): () -> Unit {
@@ -64,6 +98,8 @@ class Speaker(private val ctx: Context) {
         }
     }
 
+    // ---------- speaking ----------
+
     fun speak(text: String, after: () -> Unit) {
         stop()
         val finish = once(after)
@@ -72,21 +108,34 @@ class Speaker(private val ctx: Context) {
             return
         }
         val voice = currentVoice()
+        val eleven = KeyPool.eleven(ctx)
         val useGemini = Prefs.get(ctx, Prefs.ENGINE, "phone") == "gemini" && KeyPool.gemini(ctx).isNotEmpty()
-        if (useGemini) {
-            Thread {
-                val pcm = try {
+        if (eleven.isEmpty() && !useGemini) {
+            phoneSpeak(text, voice, finish)
+            return
+        }
+        Thread {
+            var pcm: ByteArray? = null
+            for (k in eleven.shuffled().take(2)) {
+                pcm = try {
+                    elevenPcm(text, voice, k)
+                } catch (e: Exception) {
+                    null
+                }
+                if (pcm != null) break
+            }
+            if (pcm == null && useGemini) {
+                pcm = try {
                     geminiPcm(text, voice)
                 } catch (e: Exception) {
                     null
                 }
-                handler.post {
-                    if (pcm != null) playPcm(pcm, finish) else phoneSpeak(text, voice, finish)
-                }
-            }.start()
-        } else {
-            phoneSpeak(text, voice, finish)
-        }
+            }
+            val out = pcm
+            handler.post {
+                if (out != null) playPcm(out, finish) else phoneSpeak(text, voice, finish)
+            }
+        }.start()
     }
 
     private fun phoneSpeak(text: String, voice: Voice, finish: () -> Unit) {
@@ -94,6 +143,13 @@ class Speaker(private val ctx: Context) {
         if (!ready || engine == null) {
             finish()
             return
+        }
+        val want = Prefs.get(ctx, Prefs.PHONE_VOICE)
+        if (want.isNotEmpty()) {
+            try {
+                engine.voices?.firstOrNull { it.name == want }?.let { engine.setVoice(it) }
+            } catch (_: Exception) {
+            }
         }
         engine.setPitch(voice.pitch)
         engine.setSpeechRate(voice.rate)
@@ -111,6 +167,67 @@ class Speaker(private val ctx: Context) {
         handler.postDelayed({ finish() }, text.length * 110L + 5000L)
         engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "atlas-" + System.currentTimeMillis())
     }
+
+    // ---------- ElevenLabs ----------
+
+    private fun elevenPcm(text: String, voice: Voice, key: String): ByteArray {
+        val id = elevenIds[voice.name] ?: voice.elevenId
+        try {
+            return elevenRequest(key, id, text.take(300))
+        } catch (e: Exception) {
+            val alt = elevenFindVoice(key, voice)
+            if (alt == null || alt == id) throw e
+            val out = elevenRequest(key, alt, text.take(300))
+            elevenIds[voice.name] = alt
+            return out
+        }
+    }
+
+    private fun elevenRequest(key: String, voiceId: String, text: String): ByteArray {
+        val body = JSONObject()
+            .put("text", text)
+            .put("model_id", "eleven_flash_v2_5")
+            .put(
+                "voice_settings",
+                JSONObject().put("stability", 0.45).put("similarity_boost", 0.8)
+            )
+        val req = Request.Builder()
+            .url("https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=pcm_24000")
+            .header("xi-api-key", key)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw Exception("ElevenLabs HTTP ${r.code}")
+            return r.body?.bytes() ?: throw Exception("ElevenLabs empty audio")
+        }
+    }
+
+    /** If the built-in voice id is not available, find a voice by name (or gender) in the account. */
+    private fun elevenFindVoice(key: String, voice: Voice): String? {
+        val req = Request.Builder()
+            .url("https://api.elevenlabs.io/v1/voices")
+            .header("xi-api-key", key)
+            .get()
+            .build()
+        val s = http.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) return null
+            r.body?.string() ?: return null
+        }
+        val arr = JSONObject(s).optJSONArray("voices") ?: return null
+        val wantFemale = voice == Voice.GIRL || voice == Voice.SWEET
+        var byGender: String? = null
+        for (i in 0 until arr.length()) {
+            val v = arr.getJSONObject(i)
+            val name = v.optString("name")
+            val id = v.optString("voice_id")
+            val gender = v.optJSONObject("labels")?.optString("gender") ?: ""
+            if (name.startsWith(voice.elevenName, ignoreCase = true)) return id
+            if (byGender == null && gender == (if (wantFemale) "female" else "male")) byGender = id
+        }
+        return byGender
+    }
+
+    // ---------- Gemini ----------
 
     private fun geminiPcm(text: String, voice: Voice): ByteArray {
         val keys = KeyPool.gemini(ctx).shuffled().take(2)
@@ -162,6 +279,8 @@ class Speaker(private val ctx: Context) {
             return Base64.decode(data, Base64.DEFAULT)
         }
     }
+
+    // ---------- playing raw audio (24 kHz, 16-bit, mono) ----------
 
     private fun playPcm(pcm: ByteArray, finish: () -> Unit) {
         try {

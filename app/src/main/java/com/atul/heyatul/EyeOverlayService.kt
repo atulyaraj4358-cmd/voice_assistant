@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -96,7 +97,7 @@ class EyeOverlayService : Service() {
         nm.createNotificationChannel(NotificationChannel(ch, "Atlas", NotificationManager.IMPORTANCE_LOW))
         val n: Notification = Notification.Builder(this, ch)
             .setContentTitle("Atlas is listening")
-            .setContentText("Say \"Hey Atlas\"")
+            .setContentText("Say \"Hey Atlas\" or \"Hey Atul\"")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -186,22 +187,56 @@ class EyeOverlayService : Service() {
 
     private fun isWake(text: String): Boolean = text.lowercase().contains("atlas")
 
+    private val wakePhrases = setOf("hey atlas", "hey atul", "hey a tool", "hey at all", "hey at tool", "hey actual")
+
+    /**
+     * Wake only when the whole utterance is exactly "hey atlas" / "hey atul" (or a close sound-alike),
+     * short, and confident. Other speech, videos and music are ignored; while media plays the bar is higher.
+     */
+    private fun wakeOk(h: String?): Boolean {
+        if (h == null) return false
+        return try {
+            val o = JSONObject(h)
+            val text = o.optString("text").trim().lowercase()
+            if (text !in wakePhrases) return false
+            val arr = o.optJSONArray("result") ?: return false
+            var minConf = 1.0
+            var start = Double.MAX_VALUE
+            var end = 0.0
+            for (i in 0 until arr.length()) {
+                val w = arr.getJSONObject(i)
+                minConf = minOf(minConf, w.optDouble("conf", 0.0))
+                start = minOf(start, w.optDouble("start", 0.0))
+                end = maxOf(end, w.optDouble("end", 0.0))
+            }
+            if (end - start > 2.2) return false
+            val media = (getSystemService(AUDIO_SERVICE) as AudioManager).isMusicActive
+            val need = when (Prefs.get(this, Prefs.WAKE, "S")) {
+                "R" -> if (media) 0.85 else 0.65
+                "N" -> if (media) 0.93 else 0.80
+                else -> if (media) 0.97 else 0.90
+            }
+            minConf >= need
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun startWake() {
         val m = model ?: return
         stopWake()
         eye?.sleep()
         try {
-            val grammar = "[\"hey atlas\", \"atlas\", \"[unk]\"]"
+            val grammar = "[\"hey atlas\", \"hey atul\", \"hey a tool\", \"hey at all\", \"hey at tool\", \"hey actual\", \"[unk]\"]"
             val rec = Recognizer(m, 16000.0f, grammar)
+            rec.setWords(true)
             val s = SpeechService(rec, 16000.0f)
             speech = s
             s.startListening(object : VoskListener {
-                override fun onPartialResult(hypothesis: String?) {
-                    check(hypothesis, "partial")
-                }
+                override fun onPartialResult(hypothesis: String?) {}
 
                 override fun onResult(hypothesis: String?) {
-                    check(hypothesis, "text")
+                    if (wakeOk(hypothesis)) handler.post { onWake() }
                 }
 
                 override fun onFinalResult(hypothesis: String?) {}
@@ -209,16 +244,6 @@ class EyeOverlayService : Service() {
                 override fun onError(exception: Exception?) {}
 
                 override fun onTimeout() {}
-
-                private fun check(h: String?, key: String) {
-                    if (h == null) return
-                    val t = try {
-                        JSONObject(h).optString(key)
-                    } catch (e: Exception) {
-                        ""
-                    }
-                    if (t.isNotBlank() && isWake(t)) handler.post { onWake() }
-                }
             })
         } catch (e: Exception) {
             Toast.makeText(this, "Wake word error: ${e.message}", Toast.LENGTH_LONG).show()
@@ -362,7 +387,7 @@ class EyeOverlayService : Service() {
             try {
                 router.errors.clear()
                 router.pendingConfirm = false
-                val plan = withContext(Dispatchers.IO) { ai.plan(text, convo.takeLast(8).joinToString("\n")) }
+                val plan = withContext(Dispatchers.IO) { ai.plan(text, convo.takeLast(8).joinToString("\n"), router.appLabels().joinToString(", ")) }
 
                 val hasAgent = plan.actions.any { it.type == "agent" }
                 if (hasAgent && plan.say.isNotBlank()) speakWait(plan.say)

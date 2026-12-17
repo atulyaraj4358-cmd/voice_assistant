@@ -8,6 +8,8 @@ object Prefs {
     const val ENGINE = "engine" // "phone" or "gemini"
     const val SIZE = "size"     // "S", "M", "L"
     const val AVATAR_FILE = "avatar.png"
+    const val PHONE_VOICE = "phone_voice"
+    const val WAKE = "wake" // "S" strict, "N" normal, "R" relaxed
 
     private fun sp(c: Context) = c.getSharedPreferences("atul", Context.MODE_PRIVATE)
 

@@ -20,7 +20,7 @@ enum class Provider(val label: String, val url: String, val model: String, val j
     GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
     CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
     GEMINI("Gemini", "", "gemini-flash-latest", false),
-    VERTEX("Google Vertex", "", "gemini-2.5-flash", false),
+    VERTEX("Google Vertex", "", "gemini-3-flash-preview", false),
     OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
     ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
     NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
@@ -43,6 +43,15 @@ object KeyPool {
         else -> null
     }
 
+    fun tokens(text: String): List<String> =
+        text.split(Regex("[\\s,;]+"))
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+    /** Provider name for a key, or null if the key type is not recognised. */
+    fun labelOf(k: String): String? = if (k.startsWith("sk_")) "ElevenLabs" else detect(k)?.label
+
     fun all(ctx: Context): List<KeyInfo> {
         val text = Secrets.RAW + "\n" + Prefs.get(ctx, Prefs.KEYS)
         return text.split(Regex("[\\s,;]+"))
@@ -58,6 +67,14 @@ object KeyPool {
             .values
             .flatMap { it.shuffled() }
             .take(8)
+
+    /** ElevenLabs keys start with "sk_" (used only for the sweet voice). */
+    fun eleven(ctx: Context): List<String> =
+        (Secrets.RAW + "\n" + Prefs.get(ctx, Prefs.KEYS))
+            .split(Regex("[\\s,;]+"))
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.startsWith("sk_") }
+            .distinct()
 
     fun gemini(ctx: Context): List<String> =
         all(ctx).filter { it.provider == Provider.GEMINI }.map { it.key }
@@ -82,10 +99,11 @@ class AiClient(private val ctx: Context) {
         .build()
     private val jsonType = "application/json".toMediaType()
 
-    fun plan(userText: String, history: String = ""): Plan {
+    fun plan(userText: String, history: String = "", apps: String = ""): Plan {
         val now = SimpleDateFormat("EEEE, dd MMM yyyy, HH:mm", Locale.ENGLISH).format(Date())
         val conv = if (history.isNotBlank()) "Conversation so far:\n$history\n\n" else ""
-        val raw = chat(PLAN_SYSTEM, "Current time: $now\n$conv" + "User said: $userText")
+        val appLine = if (apps.isNotBlank()) "Installed apps (for open_app use the closest of these names; the speech may be misheard): $apps\n\n" else ""
+        val raw = chat(PLAN_SYSTEM, "Current time: $now\n$appLine$conv" + "User said: $userText")
         return parsePlan(raw)
     }
 
@@ -127,14 +145,23 @@ class AiClient(private val ctx: Context) {
     // ---------- trying keys ----------
 
     private fun chat(system: String, user: String): String {
-        val keys = KeyPool.ordered(ctx)
-        if (keys.isEmpty()) throw Exception("No API key found. Add keys in the app.")
+        val all = KeyPool.ordered(ctx)
+        if (all.isEmpty()) throw Exception("No API key found. Add one in the app.")
+        val now = System.currentTimeMillis()
+        val ready = all.filter { (cooldown[it.key] ?: 0L) <= now }
+        val keys = if (ready.isNotEmpty()) ready else all
         val errs = mutableListOf<String>()
         for (k in keys) {
             try {
                 return call(k, system, user)
             } catch (e: Exception) {
                 errs.add("${k.provider.label}: ${e.message}")
+                if (e is HttpEx) {
+                    when (e.code) {
+                        429 -> cooldown[k.key] = now + 10 * 60_000L      // limit finished, skip for 10 min
+                        401, 403 -> cooldown[k.key] = now + 60 * 60_000L // bad key, skip for an hour
+                    }
+                }
             }
         }
         throw Exception(errs.joinToString(" | "))
@@ -147,7 +174,7 @@ class AiClient(private val ctx: Context) {
             return run(k, first, system, user)
         } catch (e: HttpEx) {
             if (e.code != 404 && e.code != 400) throw e
-            val alt = discover(k)
+            val alt = discover(k, first)
             if (alt == null || alt == first) throw e
             val out = run(k, alt, system, user)
             modelCache[k.provider] = alt
@@ -270,7 +297,7 @@ class AiClient(private val ctx: Context) {
 
     // ---------- finding a working model ----------
 
-    private fun discover(k: KeyInfo): String? = try {
+    private fun discover(k: KeyInfo, tried: String): String? = try {
         when (k.provider) {
             Provider.GEMINI -> {
                 val s = getText(
@@ -295,7 +322,9 @@ class AiClient(private val ctx: Context) {
                     "flash"
                 )
             }
-            Provider.VERTEX, Provider.ANTHROPIC -> null
+            Provider.VERTEX -> listOf("gemini-3-flash-preview", "gemini-3.1-pro-preview", "gemini-2.5-flash")
+                .firstOrNull { it != tried }
+            Provider.ANTHROPIC -> null
             else -> {
                 val url = k.provider.url.replace("/chat/completions", "/models")
                 val s = getText(url, mapOf("Authorization" to "Bearer ${k.key}"))
@@ -328,11 +357,12 @@ class AiClient(private val ctx: Context) {
 
     companion object {
         private val modelCache = mutableMapOf<Provider, String>()
+        private val cooldown = mutableMapOf<String, Long>()
 
         private val PLAN_SYSTEM = """
 You are Atlas, a voice assistant that controls an Android phone. The user speaks English.
 Reply ONLY with one JSON object: {"say":"...","actions":[...]}.
-- "say": a short spoken reply in English (max 2 short sentences).
+- "say": a short spoken reply in English (max 2 short sentences). Sound sweet, warm and friendly, like a caring friend.
 - "actions": ordered list of objects, each {"type":"...", ...args}. Empty list if the user is only chatting.
 
 Action types:
@@ -353,7 +383,8 @@ timer {seconds}
 torch {on: true|false}
 volume {dir: up|down|mute}
 open_settings {page: wifi|bluetooth|display|sound|battery|apps|airplane|main}
-youtube_search {query}
+youtube_search {query}  (only show search results)
+youtube_play {query}  (search AND start playing the first video)
 web_search {query}
 wait {ms}
 agent {goal}  (for ANY multi-step task inside apps: message, comment on or search for a specific person or post, fill forms, follow/like, skip ads... put the full goal and the exact text to write)
@@ -365,6 +396,8 @@ Rules:
 - For alarms compute hour/minute from the current time when the user says relative times.
 - If the user is just chatting or asking a question, answer naturally like a friendly assistant with an empty actions list.
 - For multi-step tasks inside apps return ONE action: {"type":"agent","goal":"..."} and in "say" a short "On it".
+- For open_app always use the closest matching name from the installed apps list, even if the user's words sound slightly different or short (e.g. "insta" means Instagram).
+- If the user says play, start, watch or chalao on YouTube use youtube_play; use youtube_search only when they just want to search.
 - Never invent actions that are not in the list.
 """.trimIndent()
 
@@ -392,7 +425,7 @@ Rules:
 
         private val ANSWER_SYSTEM = """
 You are Atlas, a voice assistant on an Android phone. Using the phone data given, answer the user's request.
-Reply ONLY with JSON: {"say":"..."}. Keep it short and natural for speaking, in English.
+Reply ONLY with JSON: {"say":"..."}. Keep it short and natural for speaking, in English, in a sweet, warm and friendly tone.
 When reading messages say who sent what.
 """.trimIndent()
     }

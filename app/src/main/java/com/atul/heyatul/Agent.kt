@@ -15,7 +15,7 @@ class Agent(
     private val ctx: Context,
     private val ai: AiClient,
     private val router: CommandRouter,
-    private val io: IO
+    private val io: Agent.IO
 ) {
     interface IO {
         suspend fun confirm(question: String): Boolean
@@ -82,10 +82,19 @@ class Agent(
                     if (n == null) {
                         history.add("step $step: invalid text field index")
                     } else {
-                        acc.typeNode(n, text)
+                        acc.tapNode(n)       // real tap so the keyboard opens
+                        delay(800)
+                        var ok = acc.enterText(text)
+                        if (!ok) {
+                            delay(500)
+                            ok = acc.enterText(text)
+                        }
                         lastTyped = text
                         okToRisk = false
-                        history.add("step $step: typed \"${text.take(40)}\" into [${n.idx}]")
+                        history.add(
+                            if (ok) "step $step: typed \"${text.take(40)}\" into [${n.idx}] (confirmed on screen)"
+                            else "step $step: FAILED to type into [${n.idx}], tap the text field again and retry"
+                        )
                     }
                 }
                 "enter" -> {

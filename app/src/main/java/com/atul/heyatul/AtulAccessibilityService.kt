@@ -2,6 +2,9 @@ package com.atul.heyatul
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
@@ -180,20 +183,46 @@ class AtulAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** A real touch tap at the element's centre (works on apps that ignore "click" actions). */
     fun tapNode(n: UiNode): Boolean {
-        if (clickNode(n.info)) return true
+        if (n.bounds.isEmpty) return clickNode(n.info)
         tapXY(n.bounds.exactCenterX(), n.bounds.exactCenterY())
         return true
+    }
+
+    /**
+     * Types into the field that currently has focus (call after tapping the field and letting the
+     * keyboard open). 1) set text, 2) if the text did not appear, paste it through the clipboard.
+     */
+    fun enterText(text: String): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root) ?: return false
+
+        val b = Bundle()
+        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)) {
+            target.refresh()
+            if (hasText(target, text)) return true
+        }
+
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("atlas", text))
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        target.refresh()
+        return hasText(target, text)
+    }
+
+    private fun hasText(n: AccessibilityNodeInfo, text: String): Boolean {
+        val t = n.text?.toString() ?: return false
+        return t.contains(text.take(12), ignoreCase = true)
     }
 
     fun typeNode(n: UiNode, text: String): Boolean {
         val node = n.info
         node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        val b = Bundle()
-        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)) return true
-        return typeText(text)
+        return enterText(text)
     }
 
     fun tapXY(x: Float, y: Float) {
