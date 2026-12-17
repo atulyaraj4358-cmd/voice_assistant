@@ -82,10 +82,18 @@ class AiClient(private val ctx: Context) {
         .build()
     private val jsonType = "application/json".toMediaType()
 
-    fun plan(userText: String): Plan {
+    fun plan(userText: String, history: String = ""): Plan {
         val now = SimpleDateFormat("EEEE, dd MMM yyyy, HH:mm", Locale.ENGLISH).format(Date())
-        val raw = chat(PLAN_SYSTEM, "Current time: $now\nUser said: $userText")
+        val conv = if (history.isNotBlank()) "Conversation so far:\n$history\n\n" else ""
+        val raw = chat(PLAN_SYSTEM, "Current time: $now\n$conv" + "User said: $userText")
         return parsePlan(raw)
+    }
+
+    /** One step of agent mode: returns a single JSON action. */
+    fun agentStep(goal: String, screen: String, history: List<String>): JSONObject {
+        val steps = if (history.isEmpty()) "(none yet)" else history.takeLast(10).joinToString("\n")
+        val raw = chat(AGENT_SYSTEM, "Goal: $goal\n\nSteps so far:\n$steps\n\nCurrent screen:\n$screen")
+        return JSONObject(clean(raw))
     }
 
     fun answer(userText: String, phoneData: String): String {
@@ -348,13 +356,38 @@ open_settings {page: wifi|bluetooth|display|sound|battery|apps|airplane|main}
 youtube_search {query}
 web_search {query}
 wait {ms}
+agent {goal}  (for ANY multi-step task inside apps: message, comment on or search for a specific person or post, fill forms, follow/like, skip ads... put the full goal and the exact text to write)
 
 Rules:
 - To reply to the newest message: open_last_notification, wait 1500, type_text, confirm_send. In "say" ask "Shall I send it?".
 - Never send a message without confirm_send.
 - To only read messages/notifications use read_notifications. For questions about the screen use read_screen.
 - For alarms compute hour/minute from the current time when the user says relative times.
+- If the user is just chatting or asking a question, answer naturally like a friendly assistant with an empty actions list.
+- For multi-step tasks inside apps return ONE action: {"type":"agent","goal":"..."} and in "say" a short "On it".
 - Never invent actions that are not in the list.
+""".trimIndent()
+
+        private val AGENT_SYSTEM = """
+You control an Android phone to reach a goal, ONE step at a time. You are shown the current screen as a numbered list.
+Reply ONLY with one JSON object (a single action):
+{"type":"tap","index":N}                 tap element N from the list
+{"type":"type","index":N,"text":"..."}   type text into text field N
+{"type":"enter"}                          press the keyboard search/enter key
+{"type":"scroll","dir":"down"|"up"}      scroll the content
+{"type":"back"} | {"type":"home"}
+{"type":"open_app","app":"Instagram"}    open an app by its name
+{"type":"wait"}                           wait for the screen to load
+{"type":"ask_confirm","question":"..."}  ask the user a yes/no question (REQUIRED before sending, posting, commenting, calling, deleting, paying)
+{"type":"done","say":"short result"}      goal finished
+{"type":"fail","say":"why"}               impossible or stuck
+
+Rules:
+- Be efficient. If the goal names an app and the current app is different, use open_app first.
+- To find a person or content use the app's search: tap the search tab/icon, type the name, press enter or tap the best matching result.
+- Before the final irreversible tap (Send, Post, Comment, Call) use ask_confirm that quotes the exact text, then tap it.
+- Only use indexes that exist in the list. If you cannot see what you need, scroll or go back.
+- Never type passwords or payment details. Never repeat the same failing action more than twice.
 """.trimIndent()
 
         private val ANSWER_SYSTEM = """

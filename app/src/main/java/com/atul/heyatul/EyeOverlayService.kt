@@ -26,18 +26,20 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.SpeechService
 import java.io.File
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import org.vosk.android.RecognitionListener as VoskListener
 
 /**
  * Heart of Atlas: shows the avatar, listens for "Hey Atlas" (offline Vosk),
- * then listens to the command, asks the AI, runs actions and speaks the reply.
+ * talks with you (conversation mode), runs quick actions or the step-by-step agent, and speaks replies.
  */
 class EyeOverlayService : Service() {
 
@@ -54,6 +56,10 @@ class EyeOverlayService : Service() {
     private var speech: SpeechService? = null
     private var recognizer: SpeechRecognizer? = null
     private var busy = false
+
+    private val convo = ArrayList<String>()
+    private var agentRunning = false
+    private var agentStop = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -124,7 +130,7 @@ class EyeOverlayService : Service() {
         lp.x = -size / 6
         lp.y = (220 * d).toInt()
 
-        // drag to move, tap to wake
+        // drag to move, tap to wake (or to stop the agent)
         var lastX = 0f
         var lastY = 0f
         var moved = 0f
@@ -147,7 +153,10 @@ class EyeOverlayService : Service() {
                     wm.updateViewLayout(v, lp)
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (moved < slop && !busy) onWake()
+                    if (moved < slop) {
+                        if (agentRunning) agentStop = true
+                        else if (!busy) onWake()
+                    }
                 }
             }
             true
@@ -225,6 +234,69 @@ class EyeOverlayService : Service() {
         speech = null
     }
 
+    // ---------- listening / speaking helpers ----------
+
+    private fun recognizerIntent(): Intent =
+        Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+
+    private fun makeListener(onText: (String) -> Unit, onErr: (Int) -> Unit): android.speech.RecognitionListener =
+        object : android.speech.RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onError(error: Int) {
+                onErr(error)
+            }
+
+            override fun onResults(results: Bundle?) {
+                onText(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: "")
+            }
+        }
+
+    private fun speak(text: String, after: () -> Unit) {
+        eye?.speaking()
+        speaker.speak(text) { after() }
+    }
+
+    private suspend fun speakWait(text: String) = suspendCancellableCoroutine<Unit> { cont ->
+        eye?.speaking()
+        speaker.speak(text) { if (cont.isActive) cont.resume(Unit) }
+    }
+
+    private suspend fun listenOnce(): String = suspendCancellableCoroutine { cont ->
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(
+            makeListener(
+                { t -> if (cont.isActive) cont.resume(t) },
+                { _ -> if (cont.isActive) cont.resume("") }
+            )
+        )
+        cont.invokeOnCancellation {
+            try {
+                r.destroy()
+            } catch (_: Exception) {
+            }
+        }
+        eye?.listening()
+        r.startListening(recognizerIntent())
+    }
+
+    private fun isYes(text: String): Boolean {
+        val t = text.lowercase()
+        return listOf("yes", "yeah", "yep", "send", "ok", "okay", "sure", "do it", "go ahead", "post", "haan", "han", "bhej", "हाँ", "हां", "भेज")
+            .any { t.contains(it) }
+    }
+
     // ---------- conversation ----------
 
     private fun onWake() {
@@ -235,11 +307,11 @@ class EyeOverlayService : Service() {
         router.wake()
         scope.launch {
             delay(400)
-            listenCommand(false)
+            listenCommand(confirmMode = false, followUp = false)
         }
     }
 
-    private fun listenCommand(confirmMode: Boolean) {
+    private fun listenCommand(confirmMode: Boolean, followUp: Boolean) {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             speak("Speech recognition is not available on this phone") { sleepNow() }
             return
@@ -247,36 +319,32 @@ class EyeOverlayService : Service() {
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = r
-        r.setRecognitionListener(object : android.speech.RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-
-            override fun onError(error: Int) {
-                if (confirmMode) {
-                    router.pendingConfirm = false
-                    speak("Okay, I did not send it") { sleepNow() }
-                } else {
-                    sleepNow()
+        r.setRecognitionListener(
+            makeListener(
+                { t -> if (confirmMode) handleConfirm(t) else handleCommand(t) },
+                { _ ->
+                    if (confirmMode) {
+                        router.pendingConfirm = false
+                        speak("Okay, I did not send it") { afterReply() }
+                    } else {
+                        sleepNow()
+                    }
                 }
-            }
-
-            override fun onResults(results: Bundle?) {
-                val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-                if (confirmMode) handleConfirm(t) else handleCommand(t)
-            }
-        })
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L)
+            )
+        )
         eye?.listening()
-        r.startListening(i)
+        r.startListening(recognizerIntent())
+    }
+
+    private fun afterReply() {
+        if (Prefs.on(this, "convo")) {
+            scope.launch {
+                delay(250)
+                listenCommand(confirmMode = false, followUp = true)
+            }
+        } else {
+            sleepNow()
+        }
     }
 
     private fun handleCommand(text: String) {
@@ -284,35 +352,58 @@ class EyeOverlayService : Service() {
             sleepNow()
             return
         }
+        val low = text.lowercase()
+        if (listOf("bye", "go to sleep", "that's all", "that is all", "goodbye", "stop listening").any { low.contains(it) }) {
+            speak("Okay, bye") { sleepNow() }
+            return
+        }
         eye?.thinking()
         scope.launch {
             try {
                 router.errors.clear()
                 router.pendingConfirm = false
-                val plan = withContext(Dispatchers.IO) { ai.plan(text) }
+                val plan = withContext(Dispatchers.IO) { ai.plan(text, convo.takeLast(8).joinToString("\n")) }
+
+                val hasAgent = plan.actions.any { it.type == "agent" }
+                if (hasAgent && plan.say.isNotBlank()) speakWait(plan.say)
+
                 val obs = StringBuilder()
+                var agentSummary: String? = null
                 for (a in plan.actions) {
-                    val o = router.run(a)
-                    if (o != null) obs.append(o).append('\n')
+                    if (a.type == "agent") {
+                        if (!Prefs.on(this@EyeOverlayService, "agent")) {
+                            router.errors.add("Agent mode is turned off in the app")
+                        } else {
+                            agentSummary = runAgent(a.args.optString("goal", text))
+                        }
+                    } else {
+                        val o = router.run(a)
+                        if (o != null) obs.append(o).append('\n')
+                    }
                 }
+
                 var say = plan.say
                 if (obs.isNotEmpty()) {
                     say = withContext(Dispatchers.IO) { ai.answer(text, obs.toString()) }
                 }
+                if (agentSummary != null) say = agentSummary
                 if (router.errors.isNotEmpty()) {
                     say = router.errors.joinToString(". ")
                     router.pendingConfirm = false
                 }
+                convo.add("User: $text")
+                convo.add("Atlas: $say")
+
                 if (router.pendingConfirm) {
                     if (!say.contains("?")) say += " Shall I send it?"
                     speak(say) {
                         scope.launch {
                             delay(300)
-                            listenCommand(true)
+                            listenCommand(confirmMode = true, followUp = false)
                         }
                     }
                 } else {
-                    speak(say) { sleepNow() }
+                    speak(say) { afterReply() }
                 }
             } catch (e: Exception) {
                 Prefs.put(this@EyeOverlayService, "last_error", e.message ?: "unknown error")
@@ -323,28 +414,43 @@ class EyeOverlayService : Service() {
     }
 
     private fun handleConfirm(text: String) {
-        val t = text.lowercase()
-        val yes = listOf("yes", "yeah", "yep", "send", "ok", "okay", "sure", "do it", "go ahead", "haan", "han", "bhej", "हाँ", "हां", "भेज")
-            .any { t.contains(it) }
-        if (!yes) {
+        if (!isYes(text)) {
             router.pendingConfirm = false
-            speak("Okay, I did not send it") { sleepNow() }
+            speak("Okay, I did not send it") { afterReply() }
             return
         }
         eye?.thinking()
         scope.launch {
             val ok = router.sendNow()
-            speak(if (ok) "Sent" else "I couldn't find the send button") { sleepNow() }
+            speak(if (ok) "Sent" else "I couldn't find the send button") { afterReply() }
         }
     }
 
-    private fun speak(text: String, after: () -> Unit) {
-        eye?.speaking()
-        speaker.speak(text) { after() }
+    private suspend fun runAgent(goal: String): String {
+        agentRunning = true
+        agentStop = false
+        eye?.thinking()
+        val agent = Agent(this, ai, router, object : Agent.IO {
+            override suspend fun confirm(question: String): Boolean {
+                speakWait(question)
+                val reply = listenOnce()
+                eye?.thinking()
+                return isYes(reply)
+            }
+
+            override fun stopped(): Boolean = agentStop
+        })
+        return try {
+            agent.run(goal)
+        } finally {
+            agentRunning = false
+        }
     }
 
     private fun sleepNow() {
         busy = false
+        agentStop = false
+        convo.clear()
         router.pendingConfirm = false
         recognizer?.destroy()
         recognizer = null

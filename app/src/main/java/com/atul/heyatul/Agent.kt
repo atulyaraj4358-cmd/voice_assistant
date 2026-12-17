@@ -1,0 +1,126 @@
+package com.atul.heyatul
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+
+/**
+ * Agent mode: looks at the screen, asks the AI for ONE next step, does it, and repeats
+ * until the goal is done. Anything risky (send, post, call, delete...) needs a spoken "yes".
+ */
+class Agent(
+    private val ctx: Context,
+    private val ai: AiClient,
+    private val router: CommandRouter,
+    private val io: IO
+) {
+    interface IO {
+        suspend fun confirm(question: String): Boolean
+        fun stopped(): Boolean
+    }
+
+    companion object {
+        private const val MAX_STEPS = 22
+        private val RISKY = setOf(
+            "send", "post", "publish", "share", "submit", "pay", "delete", "remove", "call",
+            "buy", "order", "confirm", "follow", "unfollow", "block", "report"
+        )
+    }
+
+    private fun isRisky(label: String): Boolean =
+        label.lowercase().split(Regex("[^a-z]+")).any { it in RISKY }
+
+    suspend fun run(goal: String): String {
+        val acc = AtulAccessibilityService.instance ?: return "Accessibility is off. Turn it on in the app."
+        val history = mutableListOf<String>()
+        var okToRisk = false
+        var lastTyped: String? = null
+        var lastSig = ""
+        var repeats = 0
+
+        for (step in 1..MAX_STEPS) {
+            if (io.stopped()) return "Okay, I stopped."
+            val snap = acc.snapshot()
+            val o: JSONObject = try {
+                withContext(Dispatchers.IO) { ai.agentStep(goal, snap.describe(), history) }
+            } catch (e: Exception) {
+                Prefs.put(ctx, "last_error", e.message ?: "AI error")
+                return "I lost connection to the AI."
+            }
+            val type = o.optString("type")
+            val sig = o.toString()
+            repeats = if (sig == lastSig) repeats + 1 else 0
+            lastSig = sig
+            if (repeats >= 2) return "I got stuck, so I stopped."
+
+            when (type) {
+                "done" -> return o.optString("say", "Done")
+                "fail" -> return o.optString("say", "I could not do that")
+                "tap" -> {
+                    val n = snap.nodes.getOrNull(o.optInt("index", -1))
+                    if (n == null) {
+                        history.add("step $step: invalid element index, look at the screen again")
+                    } else {
+                        if (isRisky(n.label) && !okToRisk) {
+                            val typed = lastTyped
+                            val q = if (typed != null) "I typed: $typed. Should I tap ${n.label.take(25)}?"
+                            else "Should I tap ${n.label.take(25)}?"
+                            if (!io.confirm(q)) return "Okay, I did not do it."
+                            okToRisk = true
+                        }
+                        acc.tapNode(n)
+                        if (isRisky(n.label)) okToRisk = false
+                        history.add("step $step: tapped [${n.idx}] ${n.label.take(40)}")
+                    }
+                }
+                "type" -> {
+                    val n = snap.nodes.getOrNull(o.optInt("index", -1))
+                    val text = o.optString("text")
+                    if (n == null) {
+                        history.add("step $step: invalid text field index")
+                    } else {
+                        acc.typeNode(n, text)
+                        lastTyped = text
+                        okToRisk = false
+                        history.add("step $step: typed \"${text.take(40)}\" into [${n.idx}]")
+                    }
+                }
+                "enter" -> {
+                    acc.imeEnter()
+                    history.add("step $step: pressed enter/search")
+                }
+                "scroll" -> {
+                    acc.swipe(o.optString("dir", "down"))
+                    history.add("step $step: scrolled ${o.optString("dir", "down")}")
+                }
+                "back" -> {
+                    acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    history.add("step $step: pressed back")
+                }
+                "home" -> {
+                    acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+                    history.add("step $step: went home")
+                }
+                "open_app" -> {
+                    val app = o.optString("app")
+                    router.run(Action("open_app", JSONObject().put("app", app)))
+                    history.add("step $step: opened app $app")
+                    delay(900)
+                }
+                "ask_confirm" -> {
+                    val q = o.optString("question", "Should I continue?")
+                    if (!io.confirm(q)) return "Okay, I stopped."
+                    okToRisk = true
+                    history.add("step $step: user confirmed")
+                }
+                "wait" -> history.add("step $step: waited")
+                else -> history.add("step $step: unknown action, use the allowed ones")
+            }
+            delay(1000)
+        }
+        return "That took too many steps, so I stopped."
+    }
+}

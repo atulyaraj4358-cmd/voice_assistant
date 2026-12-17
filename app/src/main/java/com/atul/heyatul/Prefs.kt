@@ -14,6 +14,8 @@ object Prefs {
     fun get(c: Context, key: String, def: String = ""): String =
         sp(c).getString(key, def) ?: def
 
+    fun on(c: Context, key: String, def: String = "on"): Boolean = get(c, key, def) == "on"
+
     fun put(c: Context, key: String, value: String) {
         sp(c).edit().putString(key, value).apply()
     }

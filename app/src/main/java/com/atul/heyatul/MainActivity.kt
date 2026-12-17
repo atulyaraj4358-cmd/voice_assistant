@@ -5,16 +5,22 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
-import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -34,9 +40,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var preview: EyeView
     private lateinit var speaker: Speaker
 
-    private val voiceChips = mutableListOf<Button>()
-    private val sizeChips = mutableListOf<Button>()
-    private val engineChips = mutableListOf<Button>()
+    private val voiceChips = mutableListOf<NeuButton>()
+    private val sizeChips = mutableListOf<NeuButton>()
+    private val engineChips = mutableListOf<NeuButton>()
     private val voices = Speaker.Voice.values()
     private val sizes = listOf("S", "M", "L")
     private val engines = listOf("phone", "gemini")
@@ -46,73 +52,84 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) saveAvatar(uri)
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         speaker = Speaker(this)
 
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(28))
+            setPadding(dp(10), dp(24), dp(10), dp(28))
         }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0E1018"))
-            addView(col)
-        })
+        val root = FrameLayout(this)
+        root.addView(AuroraView(this), FrameLayout.LayoutParams(-1, -1))
+        root.addView(ScrollView(this).apply { addView(col) }, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
 
-        // header + animated preview (tap it to see every state)
-        col.addView(TextView(this).apply {
+        // ---- header ----
+        col.addView(GradientTextView(this).apply {
             text = "ATLAS"
-            textSize = 30f
-            setTextColor(Color.WHITE)
+            textSize = 38f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.2f
             gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
         })
         col.addView(TextView(this).apply {
             text = "Say \"Hey Atlas\" and your phone obeys"
-            textSize = 14f
-            setTextColor(Color.parseColor("#9AA3B8"))
+            textSize = 13f
+            setTextColor(Theme.MUTED)
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(8))
+            setPadding(0, dp(2), 0, dp(6))
         })
-        preview = EyeView(this)
-        preview.layoutParams = LinearLayout.LayoutParams(dp(130), dp(130)).apply {
+
+        // ---- animated avatar preview ----
+        val previewCard = NeuCard(this)
+        val previewCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
+        preview = EyeView(this)
         preview.setOnClickListener {
             previewState = (previewState + 1) % 4
             preview.setState(EyeView.State.values()[previewState])
         }
-        col.addView(preview)
-        col.addView(TextView(this).apply {
+        previewCol.addView(preview, LinearLayout.LayoutParams(dp(130), dp(130)))
+        previewCol.addView(TextView(this).apply {
             text = "Tap the avatar to preview its animations"
-            textSize = 12f
-            setTextColor(Color.parseColor("#6B7390"))
+            textSize = 11f
+            setTextColor(Theme.MUTED)
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(12))
         })
+        previewCard.addView(previewCol)
+        previewCard.layoutParams = lp()
+        col.addView(previewCard)
         loadPreviewAvatar()
 
+        // ---- status ----
+        val statusCard = NeuCard(this)
+        val statusCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         status = TextView(this).apply {
             textSize = 15f
-            setTextColor(Color.WHITE)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            setBackgroundColor(Color.parseColor("#1A1E2C"))
+            setTextColor(Theme.TEXT)
+            setLineSpacing(0f, 1.15f)
         }
-        col.addView(status)
         lastError = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#FF6B6B"))
-            setPadding(0, dp(8), 0, 0)
+            setTextColor(Theme.RED)
+            setPadding(0, dp(6), 0, 0)
         }
-        col.addView(lastError)
+        statusCol.addView(status)
+        statusCol.addView(lastError)
+        statusCard.addView(statusCol)
+        statusCard.layoutParams = lp()
+        col.addView(statusCard)
 
-        // setup
-        col.addView(label("SETUP (top to bottom)"))
-        col.addView(button("1. Overlay permission") {
+        // ---- setup ----
+        col.addView(section("SETUP"))
+        col.addView(neuButton("1. Overlay permission") {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
-        col.addView(button("2. Mic, Call and Contacts permission") {
+        col.addView(neuButton("2. Mic, Call and Contacts permission") {
             val p = mutableListOf(
                 Manifest.permission.RECORD_AUDIO,
                 Manifest.permission.CALL_PHONE,
@@ -121,58 +138,113 @@ class MainActivity : AppCompatActivity() {
             if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS)
             requestPermissions(p.toTypedArray(), 1)
         })
-        col.addView(button("3. Turn ON Accessibility (Atlas)") {
+        col.addView(neuButton("3. Turn ON Accessibility (Atlas)") {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         })
-        col.addView(button("4. Turn ON Notification access (Atlas)") {
+        col.addView(neuButton("4. Turn ON Notification access (Atlas)") {
             startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
         })
-        col.addView(button("5. Download voice model (~40 MB, once)") { downloadModel() })
+        col.addView(neuButton("5. Download voice model (~40 MB, once)") { downloadModel() })
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
+            progressTintList = android.content.res.ColorStateList.valueOf(Theme.CYAN)
         }
-        col.addView(progress)
+        col.addView(progress, LinearLayout.LayoutParams(-1, -2).apply {
+            leftMargin = dp(24)
+            rightMargin = dp(24)
+        })
 
-        // avatar
-        col.addView(label("YOUR IMAGE"))
-        col.addView(button("Choose image from gallery") { pickImage.launch("image/*") })
-        col.addView(button("Remove image (use the eye)") {
+        // ---- abilities ----
+        col.addView(section("ABILITIES"))
+        col.addView(toggle("Conversation mode", "Keeps listening after a reply. Say \"bye\" to sleep.", "convo"))
+        col.addView(toggle("Agent mode", "Controls apps step by step: comment, message, search.", "agent"))
+        col.addView(toggle("Auto skip YouTube ads", "Taps Skip the moment it appears.", "adskip"))
+
+        // ---- image ----
+        col.addView(section("YOUR IMAGE"))
+        col.addView(neuButton("Choose image from gallery") { pickImage.launch("image/*") })
+        col.addView(neuButton("Remove image (use the eye)") {
             File(filesDir, Prefs.AVATAR_FILE).delete()
             preview.setAvatar(null)
-            Toast.makeText(this, "Removed. Restart Atlas to apply.", Toast.LENGTH_SHORT).show()
+            toast("Removed. Restart Atlas to apply.")
         })
-        col.addView(row(listOf("Small", "Medium", "Large"), sizeChips) { i ->
+        col.addView(chipGrid(listOf("Small", "Medium", "Large"), sizeChips, 3) { i ->
             Prefs.put(this, Prefs.SIZE, sizes[i])
             mark(sizeChips, i)
         })
 
-        // voice
-        col.addView(label("VOICE"))
-        col.addView(row(voices.map { it.label }, voiceChips) { i ->
+        // ---- voice ----
+        col.addView(section("VOICE"))
+        col.addView(chipGrid(voices.map { it.label }, voiceChips, 2) { i ->
             Prefs.put(this, Prefs.VOICE, voices[i].name)
             mark(voiceChips, i)
         })
         if (KeyPool.gemini(this).isNotEmpty()) {
-            col.addView(row(listOf("Phone voice", "Gemini voice"), engineChips) { i ->
+            col.addView(chipGrid(listOf("Phone voice", "Gemini voice"), engineChips, 2) { i ->
                 Prefs.put(this, Prefs.ENGINE, engines[i])
                 mark(engineChips, i)
             })
         }
-        col.addView(button("Test voice") {
-            saveKeys()
+        col.addView(neuButton("Test voice") {
             preview.speaking()
             speaker.speak("Hello, I am Atlas. How can I help you?") { preview.sleep() }
         })
 
-        // run
-        col.addView(label("RUN"))
-        col.addView(button("START ATLAS") { startAtlas() }.apply {
-            setBackgroundColor(Color.parseColor("#1F8A5B"))
+        // ---- examples ----
+        col.addView(section("WHAT CAN I SAY"))
+        val helpCard = NeuCard(this)
+        helpCard.addView(TextView(this).apply {
+            text = "\"Open YouTube and play lo-fi music\"\n" +
+                "\"Message Rahul on Instagram: hello bro\"\n" +
+                "\"Comment nice pic on my latest post\"\n" +
+                "\"Read my new messages\"\n" +
+                "\"Set an alarm for 6 am\"\n" +
+                "\"Call Mom\"\n" +
+                "\"What is the capital of France?\"\n" +
+                "\"Bye\" to put Atlas to sleep"
+            textSize = 13f
+            setTextColor(Theme.MUTED)
+            setLineSpacing(0f, 1.25f)
         })
-        col.addView(button("STOP ATLAS") {
+        helpCard.layoutParams = lp()
+        col.addView(helpCard)
+
+        // ---- run ----
+        col.addView(section("RUN"))
+        col.addView(neuButton("START ATLAS") { startAtlas() }.also { it.tv.colors = intArrayOf(Theme.GREEN, Theme.CYAN) })
+        col.addView(neuButton("STOP ATLAS") {
             stopService(Intent(this, EyeOverlayService::class.java))
+        }.also { it.tv.colors = intArrayOf(Theme.PINK, Theme.RED) })
+
+        // ---- creator ----
+        val footer = NeuCard(this)
+        val footCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val photo = ImageView(this).apply {
+            setImageBitmap(roundedBitmap(R.drawable.atulya, dp(22).toFloat()))
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        footCol.addView(photo, LinearLayout.LayoutParams(dp(150), dp(200)))
+        footCol.addView(GradientTextView(this).apply {
+            text = "Made by Atulya"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(10), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
+        footCol.addView(TextView(this).apply {
+            text = "Atlas Voice Assistant  •  v1.1"
+            textSize = 11f
+            setTextColor(Theme.MUTED)
+            gravity = Gravity.CENTER
         })
+        footer.addView(footCol)
+        footer.layoutParams = lp(16)
+        col.addView(footer)
 
         // restore selections
         mark(sizeChips, max(0, sizes.indexOf(Prefs.get(this, Prefs.SIZE, "M"))))
@@ -183,8 +255,8 @@ class MainActivity : AppCompatActivity() {
         for (i in 0 until col.childCount) {
             val v = col.getChildAt(i)
             v.alpha = 0f
-            v.translationY = dp(24).toFloat()
-            v.animate().alpha(1f).translationY(0f).setStartDelay(i * 40L).setDuration(350).start()
+            v.translationY = dp(26).toFloat()
+            v.animate().alpha(1f).translationY(0f).setStartDelay(i * 35L).setDuration(380).start()
         }
     }
 
@@ -198,29 +270,32 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    // ---------- logic ----------
+
     private fun refresh() {
-        fun tick(b: Boolean) = if (b) "✅" else "❌"
         val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val notif = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
-        status.text = listOf(
-            "Overlay: ${tick(Settings.canDrawOverlays(this))}",
-            "Mic permission: ${tick(mic)}",
-            "Accessibility: ${tick(AtulAccessibilityService.instance != null)}",
-            "Notification access: ${tick(notif)}",
-            "Voice model: ${tick(VoskModel.ready(this))}",
-            "API keys: ${tick(KeyPool.all(this).isNotEmpty())}"
-        ).joinToString("\n")
+        val sb = SpannableStringBuilder()
+        dot(sb, Settings.canDrawOverlays(this), "Overlay permission")
+        dot(sb, mic, "Microphone permission")
+        dot(sb, AtulAccessibilityService.instance != null, "Accessibility")
+        dot(sb, notif, "Notification access")
+        dot(sb, VoskModel.ready(this), "Voice model")
+        dot(sb, KeyPool.all(this).isNotEmpty(), "AI keys")
+        status.text = sb
         val err = Prefs.get(this, "last_error")
         lastError.text = if (err.isBlank()) "" else "Last AI error: $err"
     }
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        refresh()
+    private fun dot(sb: SpannableStringBuilder, ok: Boolean, text: String) {
+        val start = sb.length
+        sb.append("●  ")
+        sb.setSpan(ForegroundColorSpan(if (ok) Theme.GREEN else Theme.RED), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.append(text).append("\n")
     }
 
-    private fun saveKeys() {
-        Prefs.put(this, "last_error", "")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refresh()
     }
 
@@ -251,13 +326,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startAtlas() {
-        saveKeys()
+        Prefs.put(this, "last_error", "")
+        refresh()
         val mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         when {
             !Settings.canDrawOverlays(this) -> toast("Give the Overlay permission first")
             !mic -> toast("Give the Mic permission first")
             !VoskModel.ready(this) -> toast("Download the voice model first")
-            KeyPool.all(this).isEmpty() -> toast("Add at least one API key first")
+            KeyPool.all(this).isEmpty() -> toast("No API keys found in the app")
             else -> {
                 startForegroundService(Intent(this, EyeOverlayService::class.java))
                 toast("Atlas is running. Your avatar is on the screen")
@@ -294,64 +370,118 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    private fun roundedBitmap(res: Int, radius: Float): Bitmap {
+        val src = BitmapFactory.decodeResource(resources, res)
+        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val path = Path()
+        val r = radius * src.width / dp(150).toFloat()
+        path.addRoundRect(RectF(0f, 0f, src.width.toFloat(), src.height.toFloat()), r, r, Path.Direction.CW)
+        c.clipPath(path)
+        c.drawBitmap(src, 0f, 0f, null)
+        return out
+    }
+
     // ---------- small UI helpers ----------
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
 
+    private fun lp(top: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+
     private fun bounce(v: View) {
-        v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(80).withEndAction {
+        v.animate().scaleX(0.96f).scaleY(0.96f).setDuration(80).withEndAction {
             v.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
         }.start()
     }
 
-    private fun mark(list: List<Button>, selected: Int) {
-        list.forEachIndexed { i, b ->
-            b.setBackgroundColor(Color.parseColor(if (i == selected) "#27D6FF" else "#2A3050"))
-            b.setTextColor(if (i == selected) Color.BLACK else Color.WHITE)
-        }
-    }
-
-    private fun label(t: String) = TextView(this).apply {
+    private fun section(t: String) = GradientTextView(this).apply {
         text = t
-        textSize = 13f
-        setTextColor(Color.parseColor("#27D6FF"))
-        setPadding(0, dp(20), 0, dp(6))
-    }
-
-    private fun button(t: String, onClick: () -> Unit) = Button(this).apply {
-        text = t
-        isAllCaps = false
+        textSize = 12f
+        typeface = Typeface.DEFAULT_BOLD
+        letterSpacing = 0.2f
         setTextColor(Color.WHITE)
-        setBackgroundColor(Color.parseColor("#2A3050"))
+        setPadding(dp(14), dp(18), 0, dp(2))
+        layoutParams = LinearLayout.LayoutParams(-1, -2)
+    }
+
+    private fun neuButton(t: String, onClick: () -> Unit): NeuButton = NeuButton(this, t).apply {
         setOnClickListener {
             bounce(this)
             onClick()
         }
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(8) }
+        layoutParams = lp()
     }
 
-    private fun row(labels: List<String>, out: MutableList<Button>, onClick: (Int) -> Unit): LinearLayout {
-        val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        labels.forEachIndexed { i, t ->
-            val b = Button(this).apply {
-                text = t
-                isAllCaps = false
-                textSize = 12f
-                setTextColor(Color.WHITE)
-                setBackgroundColor(Color.parseColor("#2A3050"))
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { setMargins(dp(3), dp(6), dp(3), 0) }
-                setOnClickListener {
-                    bounce(this)
-                    onClick(i)
-                }
-            }
-            out.add(b)
-            r.addView(b)
+    private fun mark(list: List<NeuButton>, selected: Int) {
+        list.forEachIndexed { i, b -> b.select(i == selected) }
+    }
+
+    private fun chipGrid(labels: List<String>, out: MutableList<NeuButton>, perRow: Int, onClick: (Int) -> Unit): LinearLayout {
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = lp()
         }
-        return r
+        var current: LinearLayout? = null
+        labels.forEachIndexed { i, t ->
+            if (i % perRow == 0) {
+                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                grid.addView(r, LinearLayout.LayoutParams(-1, -2))
+                current = r
+            }
+            val chip = NeuButton(this, t, 13f)
+            chip.select(false)
+            chip.setOnClickListener {
+                bounce(chip)
+                onClick(i)
+            }
+            out.add(chip)
+            current?.addView(chip, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        return grid
+    }
+
+    private fun toggle(label: String, hint: String, key: String): NeuCard {
+        val card = NeuCard(this)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(GradientTextView(this).apply {
+            text = label
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        })
+        texts.addView(TextView(this).apply {
+            text = hint
+            textSize = 11f
+            setTextColor(Theme.MUTED)
+        })
+        val state = GradientTextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), 0, 0, 0)
+        }
+        row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(state, LinearLayout.LayoutParams(-2, -2))
+        card.addView(row)
+
+        fun render() {
+            val on = Prefs.on(this, key)
+            card.selectedLook = on
+            state.text = if (on) "ON" else "OFF"
+            state.colors = if (on) intArrayOf(Theme.CYAN, Theme.GREEN) else intArrayOf(Theme.MUTED, Theme.MUTED)
+        }
+        card.isClickable = true
+        card.setOnClickListener {
+            Prefs.put(this, key, if (Prefs.on(this, key)) "off" else "on")
+            render()
+            bounce(card)
+        }
+        render()
+        card.layoutParams = lp()
+        return card
     }
 }
