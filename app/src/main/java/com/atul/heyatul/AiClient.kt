@@ -35,7 +35,7 @@ object KeyPool {
         k.startsWith("gsk_") -> Provider.GROQ
         k.startsWith("csk-") -> Provider.CEREBRAS
         k.startsWith("AIza") -> Provider.GEMINI
-        k.startsWith("AQ.") -> Provider.VERTEX
+        k.startsWith("AQ.") -> Provider.GEMINI
         k.startsWith("sk-ant-") -> Provider.ANTHROPIC
         k.startsWith("sk-or-") -> Provider.OPENROUTER
         k.startsWith("nvapi-") -> Provider.NVIDIA
