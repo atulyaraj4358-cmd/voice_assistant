@@ -20,7 +20,7 @@ enum class Provider(val label: String, val url: String, val model: String, val j
     GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
     CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
     GEMINI("Gemini", "", "gemini-flash-latest", false),
-    VERTEX("Google Vertex", "", "gemini-3-flash-preview", false),
+    VERTEX("Google Vertex", "", "gemini-2.0-flash", false),
     OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
     ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
     NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
