@@ -23,6 +23,9 @@ enum class Provider(
     val jsonMode: Boolean,
     val alt: List<String> = emptyList()
 ) {
+    FREEMODEL(
+    "FreeModel", "https://freemodel.in/v1/chat/completions", "deepseek-v4.1-flash-1017", false
+    ),
     GROQ(
         "Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true,
         listOf("openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "qwen/qwen3-32b")
@@ -53,6 +56,7 @@ data class KeyInfo(val key: String, val provider: Provider, val builtin: Boolean
 /** Finds every key (from Secrets.kt and the app box) and detects the provider from its prefix. */
 object KeyPool {
     fun detect(k: String): Provider? = when {
+        k.startsWith("fm_") -> Provider.FREEMODEL
         k.startsWith("gsk_") -> Provider.GROQ
         k.startsWith("csk-") -> Provider.CEREBRAS
         k.startsWith("AIza") -> Provider.GEMINI
