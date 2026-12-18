@@ -27,6 +27,14 @@ jobs:
             git push
           fi
 
+      - name: Put API keys into the app (from the GitHub secret API_KEYS)
+        env:
+          API_KEYS: ${{ secrets.API_KEYS }}
+        run: |
+          if [ -n "$API_KEYS" ]; then
+            printf 'package com.atul.heyatul\n\nobject Secrets {\n    const val RAW = """%s"""\n}\n' "$API_KEYS" > app/src/main/java/com/atul/heyatul/Secrets.kt
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
