@@ -439,7 +439,10 @@ class EyeOverlayService : Service() {
             } catch (e: Exception) {
                 Prefs.put(this@EyeOverlayService, "last_error", e.message ?: "unknown error")
                 Toast.makeText(this@EyeOverlayService, e.message ?: "error", Toast.LENGTH_LONG).show()
-                speak("Sorry, I could not reach the AI. Open the app to see the error.") { sleepNow() }
+                val line = if ((e.message ?: "").contains("free limit", true))
+                    "Today's free limit is finished. Please add your own free key in the app."
+                else "Sorry, I could not reach the AI. Open the app to see the error."
+                speak(line) { sleepNow() }
             }
         }
     }

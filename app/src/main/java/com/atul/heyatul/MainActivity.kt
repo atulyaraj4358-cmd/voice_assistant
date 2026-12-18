@@ -163,6 +163,28 @@ class MainActivity : AppCompatActivity() {
 
         // ---- api keys ----
         col.addView(section("API KEYS"))
+        val getKeyCard = NeuCard(this)
+        val getKeyCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        getKeyCol.addView(GradientTextView(this).apply {
+            text = "Get your free AI key"
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        })
+        getKeyCol.addView(TextView(this).apply {
+            text = "1. Tap the button below\n2. Sign in with Google and tap \"Create API key\"\n3. Copy the key, come back and paste it in the box"
+            textSize = 12f
+            setTextColor(Theme.MUTED)
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, dp(6), 0, 0)
+        })
+        getKeyCard.addView(getKeyCol)
+        getKeyCard.layoutParams = lp()
+        col.addView(getKeyCard)
+        col.addView(neuButton("Create free API key (Google AI Studio)") {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        }.also { it.tv.colors = intArrayOf(Theme.GREEN, Theme.CYAN) })
+
         val keyField = NeuCard(this).apply {
             selectedLook = true
             layoutParams = lp()
@@ -290,7 +312,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(10), 0, 0)
         }, LinearLayout.LayoutParams(-1, -2))
         footCol.addView(TextView(this).apply {
-            text = "Atlas Voice Assistant  •  v1.2"
+            text = "Atlas Voice Assistant  •  v1.3"
             textSize = 11f
             setTextColor(Theme.MUTED)
             gravity = Gravity.CENTER
@@ -396,17 +418,24 @@ class MainActivity : AppCompatActivity() {
     private fun renderKeys() {
         keysList.removeAllViews()
         val mine = KeyPool.tokens(Prefs.get(this, Prefs.KEYS))
-        val builtin = KeyPool.tokens(Secrets.RAW)
-        if (mine.isEmpty() && builtin.isEmpty()) {
+        val shared = KeyPool.tokens(Secrets.RAW).any { KeyPool.detect(it) != null }
+        if (shared) {
             keysList.addView(TextView(this).apply {
-                text = "No keys yet. Paste one above."
+                text = "Atlas has a shared free key: ${Usage.left(this@MainActivity)} requests left today. " +
+                    "Add your own key so you never run out."
+                textSize = 12f
+                setTextColor(Theme.MUTED)
+                setPadding(dp(14), dp(4), dp(14), dp(4))
+            })
+        }
+        if (mine.isEmpty() && !shared) {
+            keysList.addView(TextView(this).apply {
+                text = "No keys yet. Tap Create free API key above."
                 textSize = 12f
                 setTextColor(Theme.MUTED)
                 setPadding(dp(14), dp(4), 0, 0)
             })
-            return
         }
-        for (k in builtin) keysList.addView(keyRow(k, null))
         for (k in mine) keysList.addView(keyRow(k) { removeKey(k) })
     }
 

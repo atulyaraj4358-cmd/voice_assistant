@@ -48,7 +48,7 @@ enum class Provider(
     )
 }
 
-data class KeyInfo(val key: String, val provider: Provider)
+data class KeyInfo(val key: String, val provider: Provider, val builtin: Boolean = false)
 
 /** Finds every key (from Secrets.kt and the app box) and detects the provider from its prefix. */
 object KeyPool {
@@ -73,21 +73,27 @@ object KeyPool {
     /** Provider name for a key, or null if the key type is not recognised. */
     fun labelOf(k: String): String? = if (k.startsWith("sk_")) "ElevenLabs" else detect(k)?.label
 
+    /** Your own keys first, then the keys built into the app (Secrets.kt / GitHub secret). */
     fun all(ctx: Context): List<KeyInfo> {
-        val text = Secrets.RAW + "\n" + Prefs.get(ctx, Prefs.KEYS)
-        return text.split(Regex("[\\s,;]+"))
-            .map { it.trim().trim('"', '\'') }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .mapNotNull { k -> detect(k)?.let { KeyInfo(k, it) } }
+        val mine = tokens(Prefs.get(ctx, Prefs.KEYS)).mapNotNull { k -> detect(k)?.let { KeyInfo(k, it, false) } }
+        val mineKeys = mine.map { it.key }.toSet()
+        val builtin = tokens(Secrets.RAW)
+            .filter { it !in mineKeys }
+            .mapNotNull { k -> detect(k)?.let { KeyInfo(k, it, true) } }
+        return mine + builtin
     }
 
-    fun ordered(ctx: Context): List<KeyInfo> =
-        all(ctx).groupBy { it.provider }
+    private fun sortGroup(list: List<KeyInfo>): List<KeyInfo> =
+        list.groupBy { it.provider }
             .toSortedMap(compareBy<Provider> { it.ordinal })
             .values
             .flatMap { it.shuffled() }
-            .take(8)
+
+    /** The user's own keys come first; built-in keys are only a backup. */
+    fun ordered(ctx: Context): List<KeyInfo> {
+        val a = all(ctx)
+        return (sortGroup(a.filter { !it.builtin }) + sortGroup(a.filter { it.builtin })).take(8)
+    }
 
     /** ElevenLabs keys start with "sk_" (used only for the sweet voice). */
     fun eleven(ctx: Context): List<String> =
@@ -106,6 +112,25 @@ object KeyPool {
         return "Detected: " + a.groupBy { it.provider }.entries
             .sortedBy { it.key.ordinal }
             .joinToString(", ") { "${it.key.label} x${it.value.size}" }
+    }
+}
+
+/** Each phone may use the built-in keys only this many times per day; its own keys have no cap here. */
+object Usage {
+    const val LIMIT = 60
+
+    private fun today(): String = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+
+    fun used(ctx: Context): Int =
+        if (Prefs.get(ctx, "bi_day") == today()) (Prefs.get(ctx, "bi_count", "0").toIntOrNull() ?: 0) else 0
+
+    fun left(ctx: Context): Int = (LIMIT - used(ctx)).coerceAtLeast(0)
+
+    fun add(ctx: Context) {
+        val d = today()
+        val n = if (Prefs.get(ctx, "bi_day") == d) used(ctx) + 1 else 1
+        Prefs.put(ctx, "bi_day", d)
+        Prefs.put(ctx, "bi_count", n.toString())
     }
 }
 
@@ -167,14 +192,20 @@ class AiClient(private val ctx: Context) {
 
     private fun chat(system: String, user: String): String {
         val all = KeyPool.ordered(ctx)
-        if (all.isEmpty()) throw Exception("No API key found. Add one in the app.")
+        if (all.isEmpty()) throw Exception("No API key found. Tap Create free API key in the app and add it.")
+        val usable = all.filter { !it.builtin || Usage.left(ctx) > 0 }
+        if (usable.isEmpty()) {
+            throw Exception("Today's free limit is finished. Create your own free API key in the app (1 minute).")
+        }
         val now = System.currentTimeMillis()
-        val ready = all.filter { (cooldown[it.key] ?: 0L) <= now }
-        val keys = if (ready.isNotEmpty()) ready else all
+        val ready = usable.filter { (cooldown[it.key] ?: 0L) <= now }
+        val keys = if (ready.isNotEmpty()) ready else usable
         val errs = mutableListOf<String>()
         for (k in keys) {
             try {
-                return call(k, system, user)
+                val out = call(k, system, user)
+                if (k.builtin) Usage.add(ctx)
+                return out
             } catch (e: Exception) {
                 errs.add("${k.provider.label}: ${e.message}")
                 if (e is HttpEx && (e.code == 401 || e.code == 403)) {
