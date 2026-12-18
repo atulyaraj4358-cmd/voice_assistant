@@ -15,16 +15,37 @@ import java.util.concurrent.TimeUnit
 data class Action(val type: String, val args: JSONObject)
 data class Plan(val say: String, val actions: List<Action>)
 
-/** Order here = the order providers are tried (fast ones first). */
-enum class Provider(val label: String, val url: String, val model: String, val jsonMode: Boolean) {
-    GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
-    CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
-    GEMINI("Gemini", "", "gemini-2.0-flash", false),
-    VERTEX("Google Vertex", "", "gemini-2.0-flash", false),
-    OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
-    ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-3-5-haiku-20241022", false),
-    NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
-    OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free", false)
+/** Order here = the order providers are tried (fast ones first). Each provider has several models: every model has its own free limit. */
+enum class Provider(
+    val label: String,
+    val url: String,
+    val model: String,
+    val jsonMode: Boolean,
+    val alt: List<String> = emptyList()
+) {
+    GROQ(
+        "Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true,
+        listOf("openai/gpt-oss-120b", "meta-llama/llama-4-scout-17b-16e-instruct", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "qwen/qwen3-32b")
+    ),
+    CEREBRAS(
+        "Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false,
+        listOf("gpt-oss-120b", "llama-3.3-70b", "qwen-3-32b")
+    ),
+    GEMINI(
+        "Gemini", "", "gemini-flash-latest", false,
+        listOf("gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.0-flash")
+    ),
+    VERTEX("Google Vertex", "", "gemini-3-flash-preview", false),
+    OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true, listOf("gpt-4.1-mini")),
+    ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
+    NVIDIA(
+        "NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false,
+        listOf("meta/llama-3.1-70b-instruct")
+    ),
+    OPENROUTER(
+        "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free", false,
+        listOf("google/gemma-3-27b-it:free", "openai/gpt-oss-20b:free")
+    )
 }
 
 data class KeyInfo(val key: String, val provider: Provider)
@@ -88,7 +109,7 @@ object KeyPool {
     }
 }
 
-class HttpEx(val code: Int, msg: String) : Exception(msg)
+class HttpEx(val code: Int, msg: String, val full: String = msg) : Exception(msg)
 
 /** Asks the AI. Tries every detected key in turn until one works. */
 class AiClient(private val ctx: Context) {
@@ -156,30 +177,51 @@ class AiClient(private val ctx: Context) {
                 return call(k, system, user)
             } catch (e: Exception) {
                 errs.add("${k.provider.label}: ${e.message}")
-                if (e is HttpEx) {
-                    when (e.code) {
-                        429 -> cooldown[k.key] = now + 10 * 60_000L      // limit finished, skip for 10 min
-                        401, 403 -> cooldown[k.key] = now + 60 * 60_000L // bad key, skip for an hour
-                    }
+                if (e is HttpEx && (e.code == 401 || e.code == 403)) {
+                    cooldown[k.key] = now + 60 * 60_000L // bad key: skip for an hour
                 }
             }
         }
         throw Exception(errs.joinToString(" | "))
     }
 
-    /** If the model name is old (404/400), ask the provider which models exist and retry once. */
+    /** Models of this provider that are not cooling down, best first. */
+    private fun modelsFor(k: KeyInfo): List<String> {
+        val base = listOf(k.provider.model) + k.provider.alt
+        val good = modelCache[k.provider]
+        val ordered = if (good != null) listOf(good) + base.filter { it != good } else base
+        val now = System.currentTimeMillis()
+        return ordered.filter { (cooldown[k.key + "|" + it] ?: 0L) <= now }
+    }
+
+    /**
+     * Tries the provider's models one by one. A model that hit its limit (429) is skipped for a while
+     * (longer if it was a daily limit); a model that does not exist (404/400) is skipped for hours.
+     */
     private fun call(k: KeyInfo, system: String, user: String): String {
-        val first = modelCache[k.provider] ?: k.provider.model
-        try {
-            return run(k, first, system, user)
-        } catch (e: HttpEx) {
-            if (e.code != 404 && e.code != 400) throw e
-            val alt = discover(k, first)
-            if (alt == null || alt == first) throw e
-            val out = run(k, alt, system, user)
-            modelCache[k.provider] = alt
-            return out
+        val models = modelsFor(k)
+        if (models.isEmpty()) throw HttpEx(429, "all models are cooling down, try again in a minute")
+        var last: HttpEx? = null
+        for (model in models) {
+            try {
+                val out = run(k, model, system, user)
+                modelCache[k.provider] = model
+                return out
+            } catch (e: HttpEx) {
+                last = e
+                val id = k.key + "|" + model
+                val now = System.currentTimeMillis()
+                when (e.code) {
+                    429, 413 -> {
+                        val daily = e.full.contains("per day", true) || e.full.contains("TPD") || e.full.contains("RPD")
+                        cooldown[id] = now + if (daily) 30 * 60_000L else 90_000L
+                    }
+                    404, 400 -> cooldown[id] = now + 6 * 60 * 60_000L
+                    else -> throw e
+                }
+            }
         }
+        throw last ?: HttpEx(500, "no model worked")
     }
 
     private fun run(k: KeyInfo, model: String, system: String, user: String): String = when (k.provider) {
@@ -210,7 +252,7 @@ class AiClient(private val ctx: Context) {
         for ((hk, hv) in headers) b.header(hk, hv)
         http.newCall(b.build()).execute().use { r ->
             val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s))
+            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s), s)
             return s
         }
     }
@@ -220,7 +262,7 @@ class AiClient(private val ctx: Context) {
         for ((hk, hv) in headers) b.header(hk, hv)
         http.newCall(b.build()).execute().use { r ->
             val s = r.body?.string() ?: ""
-            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s))
+            if (!r.isSuccessful) throw HttpEx(r.code, errText(r.code, s), s)
             return s
         }
     }
@@ -322,8 +364,8 @@ class AiClient(private val ctx: Context) {
                     "flash"
                 )
             }
-            Provider.VERTEX -> listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro")
-    .firstOrNull { it != tried }
+            Provider.VERTEX -> listOf("gemini-3-flash-preview", "gemini-3.1-pro-preview", "gemini-2.5-flash")
+                .firstOrNull { it != tried }
             Provider.ANTHROPIC -> null
             else -> {
                 val url = k.provider.url.replace("/chat/completions", "/models")

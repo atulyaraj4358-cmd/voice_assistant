@@ -387,7 +387,13 @@ class EyeOverlayService : Service() {
             try {
                 router.errors.clear()
                 router.pendingConfirm = false
-                val plan = withContext(Dispatchers.IO) { ai.plan(text, convo.takeLast(8).joinToString("\n"), router.appLabels().joinToString(", ")) }
+                val plan = withContext(Dispatchers.IO) { ai.plan(
+                        text,
+                        convo.takeLast(6).joinToString("\n"),
+                        if (listOf("open", "launch", "start", "run", "kholo", "khol", "chalu", "switch").any { low.contains(it) })
+                            router.appLabels().joinToString(", ")
+                        else ""
+                    ) }
 
                 val hasAgent = plan.actions.any { it.type == "agent" }
                 if (hasAgent && plan.say.isNotBlank()) speakWait(plan.say)
