@@ -19,10 +19,10 @@ data class Plan(val say: String, val actions: List<Action>)
 enum class Provider(val label: String, val url: String, val model: String, val jsonMode: Boolean) {
     GROQ("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile", true),
     CEREBRAS("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "llama3.1-8b", false),
-    GEMINI("Gemini", "", "gemini-flash-latest", false),
+    GEMINI("Gemini", "", "gemini-2.0-flash", false),
     VERTEX("Google Vertex", "", "gemini-2.0-flash", false),
     OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true),
-    ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-haiku-5-5", false),
+    ANTHROPIC("Anthropic", "https://api.anthropic.com/v1/messages", "claude-3-5-haiku-20241022", false),
     NVIDIA("NVIDIA", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct", false),
     OPENROUTER("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "meta-llama/llama-3.3-70b-instruct:free", false)
 }
