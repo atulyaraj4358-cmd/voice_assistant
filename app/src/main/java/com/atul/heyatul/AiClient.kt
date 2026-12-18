@@ -32,8 +32,8 @@ enum class Provider(
         listOf("gpt-oss-120b", "llama-3.3-70b", "qwen-3-32b")
     ),
     GEMINI(
-        "Gemini", "", "gemini-flash-latest", false,
-        listOf("gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.0-flash")
+        "Gemini", "", "gemini-flash-lite-latest", false,
+        listOf("gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview", "gemini-flash-latest", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash")
     ),
     VERTEX("Google Vertex", "", "gemini-3-flash-preview", false),
     OPENAI("OpenAI", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true, listOf("gpt-4.1-mini")),
@@ -141,7 +141,7 @@ class AiClient(private val ctx: Context) {
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .build()
     private val jsonType = "application/json".toMediaType()
 
@@ -230,17 +230,17 @@ class AiClient(private val ctx: Context) {
      * (longer if it was a daily limit); a model that does not exist (404/400) is skipped for hours.
      */
     private fun call(k: KeyInfo, system: String, user: String): String {
-        val models = modelsFor(k)
+        val models = modelsFor(k).take(4)
         if (models.isEmpty()) throw HttpEx(429, "all models are cooling down, try again in a minute")
         var last: HttpEx? = null
         for (model in models) {
+            val id = k.key + "|" + model
             try {
                 val out = run(k, model, system, user)
                 modelCache[k.provider] = model
                 return out
             } catch (e: HttpEx) {
                 last = e
-                val id = k.key + "|" + model
                 val now = System.currentTimeMillis()
                 when (e.code) {
                     429, 413 -> {
@@ -248,8 +248,12 @@ class AiClient(private val ctx: Context) {
                         cooldown[id] = now + if (daily) 30 * 60_000L else 90_000L
                     }
                     404, 400 -> cooldown[id] = now + 6 * 60 * 60_000L
+                    500, 502, 503, 504 -> cooldown[id] = now + 60_000L // provider busy: next model
                     else -> throw e
                 }
+            } catch (e: java.io.IOException) {
+                last = HttpEx(504, e.message ?: "timeout")
+                cooldown[id] = System.currentTimeMillis() + 60_000L
             }
         }
         throw last ?: HttpEx(500, "no model worked")
