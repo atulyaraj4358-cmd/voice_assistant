@@ -322,8 +322,8 @@ class AiClient(private val ctx: Context) {
                     "flash"
                 )
             }
-            Provider.VERTEX -> listOf("gemini-3-flash-preview", "gemini-3.1-pro-preview", "gemini-2.5-flash")
-                .firstOrNull { it != tried }
+            Provider.VERTEX -> listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro")
+    .firstOrNull { it != tried }
             Provider.ANTHROPIC -> null
             else -> {
                 val url = k.provider.url.replace("/chat/completions", "/models")
