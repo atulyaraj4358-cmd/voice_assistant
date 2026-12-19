@@ -149,11 +149,16 @@ class AiClient(private val ctx: Context) {
         .build()
     private val jsonType = "application/json".toMediaType()
 
+    /** Instantly cancels every running request (used by the STOP command). */
+    fun cancelAll() {
+        http.dispatcher.cancelAll()
+    }
+
     fun plan(userText: String, history: String = "", apps: String = ""): Plan {
         val now = SimpleDateFormat("EEEE, dd MMM yyyy, HH:mm", Locale.ENGLISH).format(Date())
         val conv = if (history.isNotBlank()) "Conversation so far:\n$history\n\n" else ""
         val appLine = if (apps.isNotBlank()) "Installed apps (for open_app use the closest of these names; the speech may be misheard): $apps\n\n" else ""
-        val raw = chat(PLAN_SYSTEM, "Current time: $now\n$appLine$conv" + "User said: $userText")
+        val raw = chat(PLAN_SYSTEM, "Current time: $now\n${profileLine()}$appLine$conv" + "User said: $userText")
         return parsePlan(raw)
     }
 
@@ -167,6 +172,20 @@ class AiClient(private val ctx: Context) {
     fun answer(userText: String, phoneData: String): String {
         val raw = chat(ANSWER_SYSTEM, "User asked: $userText\n\nPhone data:\n$phoneData")
         return JSONObject(clean(raw)).optString("say", "")
+    }
+
+    /** The operator profile from onboarding, so replies and messages sound like the user wants. */
+    private fun profileLine(): String {
+        val parts = mutableListOf<String>()
+        val name = Prefs.get(ctx, Prefs.USER_NAME)
+        if (name.isNotBlank()) parts.add("The user's name is $name.")
+        val tone = Prefs.get(ctx, Prefs.REPLY_TONE)
+        if (tone.isNotBlank()) parts.add("When writing messages for the user, use a $tone tone.")
+        val style = Prefs.get(ctx, Prefs.USER_PROFILE)
+        if (style.isNotBlank()) parts.add("Message sign-off style: $style.")
+        val music = Prefs.get(ctx, Prefs.MUSIC_APP)
+        if (music.isNotBlank()) parts.add("Preferred music app: $music.")
+        return if (parts.isEmpty()) "" else parts.joinToString(" ") + "\n\n"
     }
 
     private fun parsePlan(raw: String): Plan {
@@ -235,6 +254,7 @@ class AiClient(private val ctx: Context) {
      */
     private fun call(k: KeyInfo, system: String, user: String): String {
         val models = modelsFor(k).take(4)
+        val t0 = System.currentTimeMillis()
         if (models.isEmpty()) throw HttpEx(429, "all models are cooling down, try again in a minute")
         var last: HttpEx? = null
         for (model in models) {
@@ -242,6 +262,9 @@ class AiClient(private val ctx: Context) {
             try {
                 val out = run(k, model, system, user)
                 modelCache[k.provider] = model
+                lastProvider = k.provider.label
+                lastModel = model
+                lastMs = System.currentTimeMillis() - t0
                 return out
             } catch (e: HttpEx) {
                 last = e
@@ -437,6 +460,9 @@ class AiClient(private val ctx: Context) {
     }
 
     companion object {
+        @Volatile var lastProvider = ""
+        @Volatile var lastModel = ""
+        @Volatile var lastMs = 0L
         private val modelCache = mutableMapOf<Provider, String>()
         private val cooldown = mutableMapOf<String, Long>()
 
@@ -466,6 +492,8 @@ volume {dir: up|down|mute}
 open_settings {page: wifi|bluetooth|display|sound|battery|apps|airplane|main}
 youtube_search {query}  (only show search results)
 youtube_play {query}  (search AND start playing the first video)
+music_play {query}  (play a song or artist in the user's preferred music app)
+clear_recents  (close all recent apps)
 web_search {query}
 wait {ms}
 agent {goal}  (for ANY multi-step task inside apps: message, comment on or search for a specific person or post, fill forms, follow/like, skip ads... put the full goal and the exact text to write)
@@ -479,6 +507,7 @@ Rules:
 - For multi-step tasks inside apps return ONE action: {"type":"agent","goal":"..."} and in "say" a short "On it".
 - For open_app always use the closest matching name from the installed apps list, even if the user's words sound slightly different or short (e.g. "insta" means Instagram).
 - If the user says play, start, watch or chalao on YouTube use youtube_play; use youtube_search only when they just want to search.
+- When you write a message for the user, follow the tone and sign-off style from the user profile if one is given.
 - Never invent actions that are not in the list.
 """.trimIndent()
 

@@ -18,7 +18,7 @@ import kotlin.math.sin
  * The floating avatar. Shows your own image (or a default eye) inside a circle,
  * with a different animation for each state: sleeping, listening, thinking, speaking.
  */
-class EyeView(context: Context) : View(context) {
+class EyeView(context: Context) : View(context), AvatarControl {
 
     enum class State { SLEEP, LISTENING, THINKING, SPEAKING }
 
@@ -56,10 +56,12 @@ class EyeView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun sleep() = setState(State.SLEEP, 0f)
-    fun listening() = setState(State.LISTENING, 1f)
-    fun thinking() = setState(State.THINKING, 1f)
-    fun speaking() = setState(State.SPEAKING, 1f)
+    override fun sleep() = setState(State.SLEEP, 0f)
+    override fun listening() = setState(State.LISTENING, 1f)
+    override fun thinking() = setState(State.THINKING, 1f)
+    override fun speaking() = setState(State.SPEAKING, 1f)
+
+    override fun setAmplitude(a: Float) {}
 
     fun setState(s: State) = setState(s, if (s == State.SLEEP) 0f else 1f)
 

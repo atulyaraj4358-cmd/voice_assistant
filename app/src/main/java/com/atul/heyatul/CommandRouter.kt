@@ -1,6 +1,7 @@
 package com.atul.heyatul
 
 import android.accessibilityservice.AccessibilityService
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ResolveInfo
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import kotlinx.coroutines.delay
 import kotlin.math.max
@@ -63,7 +65,7 @@ class CommandRouter(private val ctx: Context) {
                 "lock_screen" -> global(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
                 "screenshot" -> global(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)
                 "wake_screen" -> wake()
-                "unlock_swipe" -> {
+                "unlock_swipe" -> if (!Prefs.on(ctx, "unlock", "on")) errors.add("Voice unlock is turned off in the app") else {
                     wake()
                     delay(800)
                     acc()?.swipe("unlock") ?: errors.add("Accessibility is off")
@@ -110,6 +112,8 @@ class CommandRouter(private val ctx: Context) {
                     delay(3500)
                     if (!tapFirstVideo()) errors.add("I opened the search but could not start a video")
                 }
+                "music_play" -> musicPlay(g.optString("query"))
+                "clear_recents" -> clearRecents()
                 "web_search" -> {
                     val uri = Uri.parse("https://www.google.com/search?q=" + Uri.encode(g.optString("query")))
                     launch(Intent(Intent.ACTION_VIEW, uri))
@@ -153,6 +157,37 @@ class CommandRouter(private val ctx: Context) {
             delay(1000)
         }
         return false
+    }
+
+    private fun musicPlay(query: String) {
+        val pkg = when (Prefs.get(ctx, Prefs.MUSIC_APP, "Auto")) {
+            "Spotify" -> "com.spotify.music"
+            "YT Music" -> "com.google.android.apps.youtube.music"
+            else -> null
+        }
+        val i = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+            .putExtra(SearchManager.QUERY, query)
+            .putExtra(MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*")
+        if (pkg != null) i.setPackage(pkg)
+        try {
+            launch(i)
+        } catch (e: Exception) {
+            errors.add("I couldn't start music for $query")
+        }
+    }
+
+    private suspend fun clearRecents() {
+        val s = acc()
+        if (s == null) {
+            errors.add("Accessibility is off")
+            return
+        }
+        s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+        delay(1100)
+        val ok = s.clickText("Clear all") || s.clickText("Close all") || s.clickText("Clear")
+        if (!ok) errors.add("I could not find the Clear all button")
+        delay(400)
+        s.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
     }
 
     suspend fun sendNow(): Boolean {

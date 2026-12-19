@@ -36,6 +36,10 @@ class Agent(
     suspend fun run(goal: String): String {
         val acc = AtulAccessibilityService.instance ?: return "Accessibility is off. Turn it on in the app."
         val history = mutableListOf<String>()
+        fun note(s: String) {
+            history.add(s)
+            AtlasBus.log(s)
+        }
         var okToRisk = false
         var lastTyped: String? = null
         var lastSig = ""
@@ -62,7 +66,7 @@ class Agent(
                 "tap" -> {
                     val n = snap.nodes.getOrNull(o.optInt("index", -1))
                     if (n == null) {
-                        history.add("step $step: invalid element index, look at the screen again")
+                        note("step $step: invalid element index, look at the screen again")
                     } else {
                         if (isRisky(n.label) && !okToRisk) {
                             val typed = lastTyped
@@ -73,14 +77,14 @@ class Agent(
                         }
                         acc.tapNode(n)
                         if (isRisky(n.label)) okToRisk = false
-                        history.add("step $step: tapped [${n.idx}] ${n.label.take(40)}")
+                        note("step $step: tapped [${n.idx}] ${n.label.take(40)}")
                     }
                 }
                 "type" -> {
                     val n = snap.nodes.getOrNull(o.optInt("index", -1))
                     val text = o.optString("text")
                     if (n == null) {
-                        history.add("step $step: invalid text field index")
+                        note("step $step: invalid text field index")
                     } else {
                         acc.tapNode(n)       // real tap so the keyboard opens
                         delay(800)
@@ -91,7 +95,7 @@ class Agent(
                         }
                         lastTyped = text
                         okToRisk = false
-                        history.add(
+                        note(
                             if (ok) "step $step: typed \"${text.take(40)}\" into [${n.idx}] (confirmed on screen)"
                             else "step $step: FAILED to type into [${n.idx}], tap the text field again and retry"
                         )
@@ -99,34 +103,34 @@ class Agent(
                 }
                 "enter" -> {
                     acc.imeEnter()
-                    history.add("step $step: pressed enter/search")
+                    note("step $step: pressed enter/search")
                 }
                 "scroll" -> {
                     acc.swipe(o.optString("dir", "down"))
-                    history.add("step $step: scrolled ${o.optString("dir", "down")}")
+                    note("step $step: scrolled ${o.optString("dir", "down")}")
                 }
                 "back" -> {
                     acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                    history.add("step $step: pressed back")
+                    note("step $step: pressed back")
                 }
                 "home" -> {
                     acc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
-                    history.add("step $step: went home")
+                    note("step $step: went home")
                 }
                 "open_app" -> {
                     val app = o.optString("app")
                     router.run(Action("open_app", JSONObject().put("app", app)))
-                    history.add("step $step: opened app $app")
+                    note("step $step: opened app $app")
                     delay(900)
                 }
                 "ask_confirm" -> {
                     val q = o.optString("question", "Should I continue?")
                     if (!io.confirm(q)) return "Okay, I stopped."
                     okToRisk = true
-                    history.add("step $step: user confirmed")
+                    note("step $step: user confirmed")
                 }
-                "wait" -> history.add("step $step: waited")
-                else -> history.add("step $step: unknown action, use the allowed ones")
+                "wait" -> note("step $step: waited")
+                else -> note("step $step: unknown action, use the allowed ones")
             }
             delay(1000)
         }

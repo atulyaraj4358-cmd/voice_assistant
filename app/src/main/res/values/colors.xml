@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_bg">#0B0D1A</color>
+    <color name="hud_bg">#03040A</color>
+    <color name="hud_cyan">#00F5FF</color>
+    <color name="hud_blue">#00A8FF</color>
+    <color name="hud_violet">#7B2CBF</color>
+    <color name="hud_magenta">#FF007F</color>
+    <color name="hud_gold">#FFD166</color>
+    <color name="hud_danger">#FF3B5C</color>
 </resources>

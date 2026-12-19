@@ -9,6 +9,11 @@ object Prefs {
     const val SIZE = "size"     // "S", "M", "L"
     const val AVATAR_FILE = "avatar.png"
     const val PHONE_VOICE = "phone_voice"
+    const val ONBOARDED = "onboarded"
+    const val USER_NAME = "user_name"
+    const val USER_PROFILE = "user_profile"
+    const val REPLY_TONE = "reply_tone"
+    const val MUSIC_APP = "music_app"
     const val WAKE = "wake" // "S" strict, "N" normal, "R" relaxed
 
     private fun sp(c: Context) = c.getSharedPreferences("atul", Context.MODE_PRIVATE)
